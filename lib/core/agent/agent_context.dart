@@ -10,6 +10,7 @@ import '../db/daos/memory_dao.dart';
 import '../db/daos/worktree_sessions_dao.dart';
 import '../image/image_agent_capability.dart';
 import '../image/image_agent_service.dart';
+import '../isolate/compute_service.dart';
 import '../llm/llm_client.dart';
 import '../llm/llm_provider.dart';
 import '../logger/app_logger.dart';
@@ -20,13 +21,19 @@ import '../memory/memory_manager.dart';
 import '../memory/project_config.dart';
 import '../memory/qdrant_service.dart';
 import '../search/search_capability.dart';
+import '../skill/skill_frontmatter.dart';
+import '../skill/skill_lifecycle.dart';
 import '../skill/skill_injector.dart';
 import '../skill/skill_model.dart';
 import '../skill/skill_registry.dart';
 import '../toolshell/agent_loop.dart';
 import '../toolshell/budget.dart';
 import '../toolshell/executor.dart';
+import '../toolshell/read_only_executor.dart';
 import '../toolshell/git_availability.dart';
+import 'subagent/subagent_pool.dart';
+import 'subagent/subagent_task.dart';
+import 'subagent/subagent_tools.dart';
 import '../toolshell/worktree_manager.dart';
 import '../tools/builtin_tool_names.dart';
 import '../../providers/database_provider.dart';
@@ -42,6 +49,7 @@ import 'agent_hook.dart';
 import 'message_pipeline.dart';
 import 'tool_middleware.dart';
 import 'tool_pipeline.dart';
+import 'transformers/compaction_policy.dart';
 import 'hooks/memory_recall_hook.dart';
 import 'hooks/memory_store_hook.dart';
 import 'hooks/kb_recall_hook.dart';
@@ -82,6 +90,18 @@ const String kToolEfficiencyGuidance = '''
 - 长驻/持续输出类命令（日志跟踪、起服务）必须用一次性形式：
   `adb logcat -d -t 500`、`... | Select-Object -Last 200`，或重定向到文件后再
   `toolshell_read`，否则会一直等到超时（超时会强杀进程树，拿不到中途输出）。
+
+# 子 Agent（并行委派）
+- 遇到**可以并行推进、彼此独立**的调研/分析类工作（"分别读 A/B/C 三块并总结"
+  "查清这个报错的所有出现位置"），可以派生 1~3 个子 Agent：
+  `toolshell_agent_spawn(title=…, instruction=…)`。它**立即返回**，你继续干自己的活，
+  不要等、不要轮询。
+- 子 Agent 用和你相同的模型，只读模式下只有 read/search；它**看不到**你的对话历史，
+  所以 instruction 必须自包含：目标、范围、约束、输出格式、验收标准。
+- 不要为"三两步就能自己做完"的小事派生，也不要派生"替你做决策"的活；
+  同时最多 3 个在跑，本会话上限 12 个。
+- 完成时结果会自动作为一条系统消息进入上下文。只有"现在就必须用它的结果"时
+  才 `toolshell_agent_wait(id=…)`；平时不要反复查 status。
 ''';
 
 /// Agent 执行上下文 — 封装一次对话所需的全部运行时资源
@@ -173,6 +193,12 @@ class AgentContextBuilder {
 
   /// 技能注入器 — 跨轮次复用以维护 pin 状态和 prompt 缓存
   SkillInjector? _skillInjector;
+
+  /// 技能正文生命周期（加载 / 使用判定 / 卸载），会话级
+  final SkillLifecycle _skillLifecycle = SkillLifecycle();
+
+  /// 子 Agent 池（主 Agent 派生、并行、非阻塞），会话级
+  SubAgentPool? _subAgentPool;
 
   AgentContextBuilder(this._ref);
 
@@ -310,6 +336,53 @@ class AgentContextBuilder {
     // ─── 可插拔能力 (Capabilities) ───
     final capabilities = await _collectCapabilities();
     final customHandlers = <String, CustomToolHandler>{};
+
+    // ─── 子 Agent：主 Agent 可自主派生、并行、非阻塞 ───
+    // 子 Agent 复用主 Agent 的模型卡（同一模型），拥有独立的消息历史、独立的
+    // 只读/可写 Executor 与独立预算；派生后立即返回，主 Agent 继续工作，
+    // 完成时结果作为一条 system 消息回到主上下文。
+    final allowSubAgentWrite =
+        effectiveMode == PermissionMode.auto || sessionAutoApprove;
+    final subAgentPool = _subAgentPool ??= SubAgentPool(
+      maxConcurrent: 3,
+      maxTotalPerConversation: 12,
+      runner: (task) => _runSubAgentTask(
+        task,
+        modelCard: modelCard,
+        workDir: effectiveRoot,
+        parentTools: tools,
+        allowWrite: allowSubAgentWrite,
+      ),
+      onFinished: (task) => _onSubAgentFinished(task, existingMessages),
+    );
+    customHandlers[SubAgentTools.spawn] = (args) => _spawnSubAgent(
+      subAgentPool,
+      args,
+      allowWrite: allowSubAgentWrite,
+    );
+    customHandlers[SubAgentTools.status] = (args) =>
+        _subAgentStatus(subAgentPool, args);
+    customHandlers[SubAgentTools.wait] = (args) =>
+        _waitSubAgent(subAgentPool, args);
+    customHandlers[SubAgentTools.cancel] = (args) =>
+        _cancelSubAgent(subAgentPool, args);
+    for (final name in SubAgentTools.names) {
+      toolSourceMapping[name] = '子Agent';
+    }
+    tools.addAll(SubAgentTools.definitions);
+
+    // 技能正文按需加载（渐进披露第二步）：system prompt 里只有技能索引，
+    // 模型看到相关的名字后再用它把正文拉进上下文。与工作目录无关，
+    // 所以注册在 if (hasRealWorkDir) 之外。
+    {
+      final skillRegistry = _ref.read(skillRegistryProvider);
+      customHandlers['toolshell_skill_load'] = (args) =>
+          _loadSkillBody(skillRegistry, args);
+      toolSourceMapping['toolshell_skill_load'] = '元技能:ToolShell';
+      customHandlers['toolshell_skill_unload'] = (args) =>
+          _unloadSkillBody(args);
+      toolSourceMapping['toolshell_skill_unload'] = '元技能:ToolShell';
+    }
 
     // 技能安装工具 (toolshell_install_skill): 把工作目录里临时做好的技能
     // 提升到全局技能库。仅在工作目录模式注册 (其工具定义也只在 toolshell/tools.json)。
@@ -479,6 +552,11 @@ class AgentContextBuilder {
       if (hasWorkDir) ScheduleHook(projectRoot: workDir),
       // System 元技能 Hook — 首次会话自动探测开发环境
       if (hasWorkDir) SystemProbeHook(),
+      // 技能正文生命周期：连续若干轮没用到的技能正文自动卸载
+      SkillLifecycleHook(
+        lifecycle: _skillLifecycle,
+        rebuildSection: () => buildSkillsPrompt(),
+      ),
       // 来自 Capabilities 的 hooks
       for (final cap in capabilities)
         if (cap.isActive) ...cap.hooks,
@@ -505,9 +583,23 @@ class AgentContextBuilder {
             // contextWindow 为 0 时，ContextCompactor 用 128K 兜底
             contextWindow: modelCard.contextWindow,
             modelName: modelCard.model,
-            // 输出预留跟模型卡走：否则用户把最大输出改大后阈值仍按 12.8K 算，
+            // 输出预留跟模型卡走：否则用户把最大输出改大后阈值仍按固定值算，
             // 触发点偏晚，最后直接撞上游上限。
             maxOutputTokens: modelCard.maxOutputTokens,
+            // 保真档位 / 节奏来自设置。两者都是默认值时传 null，
+            // 压缩器沿用内部兼容映射（老用户行为不变）。
+            policyOverride: CompactionPolicy.fromSettingsOrNull(
+              contextWindow: modelCard.contextWindow > 0
+                  ? modelCard.contextWindow
+                  : 128000,
+              outputReserve: modelCard.maxOutputTokens > 0
+                  ? modelCard.maxOutputTokens
+                  : kDefaultMaxOutputTokens,
+              fidelityName:
+                  _ref.read(settingsProvider).valueOrNull?.compactionFidelity,
+              cadenceName:
+                  _ref.read(settingsProvider).valueOrNull?.compactionCadence,
+            ),
             // 自学习：按 (baseUrl, model) 记住"这条通道实际能装多少"
             capacityKey: ContextCapacityRegistry.keyOf(
               modelCard.baseUrl,
@@ -855,6 +947,418 @@ class AgentContextBuilder {
     }
   }
 
+  /// 自定义工具 `toolshell_skill_load` 的执行体：按名字取技能正文。
+  ///
+  /// 渐进披露的第二步——system prompt 里只放索引（name + description），
+  /// 模型判断相关后再用这个工具把正文拉进上下文。这样技能正文不会常驻，
+  /// 用不到的技能一个 token 都不占。
+  Future<String> _loadSkillBody(
+    SkillRegistry registry,
+    Map<String, dynamic> args,
+  ) async {
+    final raw = args['name'] ?? args['skill'];
+    final name = raw is String ? raw.trim() : '';
+    if (name.isEmpty) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'INVALID_ARGS',
+        'detail': '缺少 name（技能名，见 system prompt 里的"可用技能（索引）"）',
+      });
+    }
+
+    final skills = _collectAllSkills();
+    Skill? match;
+    for (final skill in skills) {
+      if (skill.name == name || skill.id == name) {
+        match = skill;
+        break;
+      }
+    }
+    match ??= () {
+      for (final skill in skills) {
+        if (skill.name.toLowerCase() == name.toLowerCase()) return skill;
+      }
+      return null;
+    }();
+
+    if (match == null) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'SKILL_NOT_FOUND',
+        'detail': '没有名为「$name」的技能。当前可用: '
+            '${skills.map((s) => s.name).join(", ")}',
+      });
+    }
+    if (!match.isActive) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'SKILL_DISABLED',
+        'detail': '技能「${match.name}」当前未启用，请让用户在技能页打开它',
+      });
+    }
+
+    final body = await registry.loadSkillPrompt(match);
+    if (body.trim().isEmpty) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'SKILL_EMPTY',
+        'detail': '技能「${match.name}」的 SKILL.md 没有正文',
+      });
+    }
+
+    // 注册到生命周期：后续若连续若干轮没再用，会从上下文里自动卸载
+    final record = _skillLifecycle.load(
+      name: match.name,
+      path: match.path,
+      body: body,
+    );
+    final truncated = record.body.length < body.length;
+
+    AppLogger.instance.log(
+      '[SkillLoad] 按需加载技能正文: ${match.name} (${body.length} 字符'
+      '${truncated ? ', 已截断' : ''})',
+    );
+
+    return jsonEncode({
+      'status': 'ok',
+      'skill': match.name,
+      'name': match.name,
+      'path': match.path,
+      'chars': body.length,
+      'content': record.body,
+      'truncated': truncated,
+      if (truncated)
+        'hint': '正文过长已截断。需要后面的部分用 toolshell_read('
+            'path="${match.path}/SKILL.md", start_line=…) 接着读；'
+            '也可以先只读你需要的章节。',
+      'note': '该技能正文已驻留上下文，最近用不到时会被自动卸载；'
+          '需要立刻释放可调用 toolshell_skill_unload(name="${match.name}")。',
+    });
+  }
+
+  /// 自定义工具 `toolshell_skill_unload` 的执行体：立刻卸载某个技能正文。
+  Future<String> _unloadSkillBody(Map<String, dynamic> args) async {
+    final raw = args['name'] ?? args['skill'];
+    final name = raw is String ? raw.trim() : '';
+    if (name.isEmpty) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'INVALID_ARGS',
+        'detail': '缺少 name（要卸载的技能名）；传 "*" 卸载全部已加载技能',
+      });
+    }
+
+    if (name == '*') {
+      final names = _skillLifecycle.loaded
+          .map((s) => s.name)
+          .toList(growable: false);
+      for (final n in names) {
+        _skillLifecycle.unload(n);
+      }
+      return jsonEncode({
+        'status': 'ok',
+        'unloaded': names,
+        'note': '已卸载全部技能正文；下一轮 system prompt 只保留索引',
+      });
+    }
+
+    final removed = _skillLifecycle.unload(name);
+    return jsonEncode({
+      'status': removed ? 'ok' : 'not_loaded',
+      'skill': name,
+      'note': removed
+          ? '技能正文已卸载，下一轮起不再占用上下文；需要时可重新 toolshell_skill_load'
+          : '该技能当前没有加载正文（可能本来就没加载，或已被自动卸载）',
+    });
+  }
+
+  // ─── 子 Agent 工具执行体 ───────────────────────────────────
+
+  /// `toolshell_agent_spawn`：派生一个子 Agent 后**立即返回**。
+  Future<String> _spawnSubAgent(
+    SubAgentPool pool,
+    Map<String, dynamic> args, {
+    required bool allowWrite,
+  }) async {
+    final title = (args['title'] as String?)?.trim() ?? '';
+    final instruction = (args['instruction'] as String?)?.trim() ?? '';
+    if (instruction.isEmpty) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'INVALID_ARGS',
+        'detail': '缺少 instruction：子 Agent 看不到你的对话历史，'
+            '必须给出自包含的任务说明（目标/范围/约束/输出格式/验收标准）',
+      });
+    }
+
+    final mode = switch ((args['mode'] as String?)?.trim().toLowerCase()) {
+      'write' => SubAgentMode.write,
+      _ => SubAgentMode.read,
+    };
+    if (mode == SubAgentMode.write && !allowWrite) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'WRITE_NOT_ALLOWED',
+        'detail': '当前会话没有授权写操作（normal 模式下子 Agent 不能弹窗确认），'
+            '请用 mode=read 派生只读子 Agent，或先让用户把会话切到 auto 模式',
+      });
+    }
+
+    final maxRounds = args['max_rounds'] is int
+        ? args['max_rounds'] as int
+        : null;
+    final task = pool.spawn(
+      title: title,
+      instruction: instruction,
+      mode: mode,
+      maxRounds: maxRounds,
+    );
+    if (task == null) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'SPAWN_LIMIT',
+        'detail': '本会话已派生 ${pool.maxTotalPerConversation} 个子 Agent（上限），'
+            '请先处理已有结果，或自己完成这件事',
+      });
+    }
+
+    return jsonEncode({
+      'status': 'accepted',
+      'id': task.id,
+      'title': task.title,
+      'mode': task.mode.name,
+      'queued': task.status == SubAgentStatus.queued,
+      'note': '子 Agent 已开始后台执行，你不要等待，继续做手上的工作；'
+          '它完成后结果会作为一条系统消息自动进入上下文。'
+          '如果现在就必须用它的结果，用 toolshell_agent_wait(id="${task.id}")。',
+    });
+  }
+
+  /// `toolshell_agent_status`：查状态（可选含正文）。
+  Future<String> _subAgentStatus(
+    SubAgentPool pool,
+    Map<String, dynamic> args,
+  ) async {
+    final id = (args['id'] as String?)?.trim() ?? '';
+    final includeResult = args['include_result'] == true;
+
+    if (id.isEmpty) {
+      if (pool.tasks.isEmpty) {
+        return jsonEncode({
+          'status': 'ok',
+          'agents': const [],
+          'note': '当前会话还没有派生过子 Agent',
+        });
+      }
+      return jsonEncode({
+        'status': 'ok',
+        'active': pool.activeCount,
+        'queued': pool.queuedCount,
+        'agents': pool.tasks.map((t) => t.toJson()).toList(),
+      });
+    }
+
+    final task = pool.find(id);
+    if (task == null) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'AGENT_NOT_FOUND',
+        'detail': '没有这个子 Agent: $id。可用: ${pool.tasks.map((t) => t.id).join(", ")}',
+      });
+    }
+    return jsonEncode({
+      'status': 'ok',
+      ...task.toJson(includeResult: includeResult),
+    });
+  }
+
+  /// `toolshell_agent_wait`：等结果（模型主动选择阻塞）。
+  Future<String> _waitSubAgent(
+    SubAgentPool pool,
+    Map<String, dynamic> args,
+  ) async {
+    final id = (args['id'] as String?)?.trim() ?? '';
+    if (id.isEmpty) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'INVALID_ARGS',
+        'detail': '缺少 id',
+      });
+    }
+    final task = pool.find(id);
+    if (task == null) {
+      return jsonEncode({
+        'status': 'error',
+        'code': 'AGENT_NOT_FOUND',
+        'detail': '没有这个子 Agent: $id',
+      });
+    }
+
+    final seconds = switch (args['timeout_seconds']) {
+      final int v => v.clamp(5, 600),
+      _ => 180,
+    };
+    final done = await pool.wait(id, timeout: Duration(seconds: seconds));
+
+    if (!done.isTerminal) {
+      return jsonEncode({
+        'status': 'timeout',
+        'id': done.id,
+        'state': done.status.name,
+        'note': '子 Agent 还没结束（已等 ${seconds}s）。先继续别的工作，'
+            '它的结果稍后会自动出现；不要反复 wait。',
+      });
+    }
+    return jsonEncode({
+      'status': done.status == SubAgentStatus.done ? 'ok' : 'failed',
+      'id': done.id,
+      'state': done.status.name,
+      if (done.error != null) 'error': done.error,
+      if (done.result != null) 'result': done.result,
+    });
+  }
+
+  /// `toolshell_agent_cancel`：取消。
+  Future<String> _cancelSubAgent(
+    SubAgentPool pool,
+    Map<String, dynamic> args,
+  ) async {
+    final id = (args['id'] as String?)?.trim() ?? '';
+    final ok = id.isNotEmpty && pool.cancel(id);
+    return jsonEncode({
+      'status': ok ? 'ok' : 'not_cancelled',
+      'id': id,
+      'note': ok ? '已取消' : '没有可取消的任务（不存在或已结束）',
+    });
+  }
+
+  /// 真正跑一个子 Agent：独立 LlmClient（同主模型）+ 独立 Executor + 新 AgentLoop。
+  Future<SubAgentRunResult> _runSubAgentTask(
+    SubAgentTask task, {
+    required ModelCard modelCard,
+    required String workDir,
+    required List<Map<String, dynamic>> parentTools,
+    required bool allowWrite,
+  }) async {
+    final write = task.mode == SubAgentMode.write && allowWrite;
+    final llm = LlmClient(
+      baseUrl: modelCard.baseUrl,
+      apiKey: modelCard.apiKey,
+      model: modelCard.model,
+      provider: LlmProviderX.fromId(modelCard.provider),
+      maxOutputTokens: modelCard.maxOutputTokens,
+    );
+
+    final Executor executor = write
+        ? Executor(
+            projectRoot: workDir,
+            pythonPath: _ref.read(sessionPythonProvider),
+            npmPath: _ref.read(sessionNpmProvider),
+            permissionMode: PermissionMode.auto,
+            allowOutsideRoot: true,
+          )
+        : ReadOnlyExecutor(projectRoot: workDir, allowOutsideRoot: true);
+
+    final tools = SubAgentTools.inheritFrom(parentTools, write: write);
+    final messages = <Map<String, dynamic>>[
+      {'role': 'system', 'content': _subAgentSystemPrompt(task)},
+    ];
+    final loop = AgentLoop(
+      llm: llm,
+      executor: executor,
+      tools: tools,
+      messages: messages,
+      budget: ExecutionBudget(limits: ExecutionLimits.quick),
+      maxToolCallRounds: task.maxRounds ?? 20,
+    );
+
+    var tokens = ComputeService.estimateTokens(task.instruction);
+    var toolCalls = 0;
+    final buffer = StringBuffer();
+
+    await for (final event in loop.chat(task.instruction)) {
+      switch (event) {
+        case AgentDone(content: final content):
+          return SubAgentRunResult(
+            content: content.isNotEmpty ? content : buffer.toString(),
+            toolCalls: toolCalls,
+            tokens: tokens + ComputeService.estimateTokens(content),
+          );
+        case AgentError(message: final message):
+          throw Exception(message);
+        case AgentToken(text: final text):
+          buffer.write(text);
+          tokens += ComputeService.estimateTokens(text);
+        case AgentReasoningToken(text: final text):
+          tokens += ComputeService.estimateTokens(text);
+        case AgentToolStart():
+          toolCalls++;
+        case AgentToolResult():
+        case AgentHtmlGenerated():
+        case AgentSvgGenerated():
+        case AgentVideoGenerated():
+        case AgentImageGenerated():
+        case AgentBudgetTick():
+        case AgentBudgetExtended():
+          break;
+        case AgentLoopLimitReached(rounds: final rounds):
+          throw Exception('子 Agent 工具轮次达到上限($rounds)仍未收敛');
+        case AgentBudgetStop(
+          reason: final reason,
+          checkpoint: final checkpoint,
+        ):
+          throw Exception(
+            '子 Agent 预算耗尽(${reason.humanReason})\n'
+            '${checkpoint.toMarkdown(reason: reason)}',
+          );
+      }
+    }
+    return SubAgentRunResult(
+      content: buffer.toString(),
+      toolCalls: toolCalls,
+      tokens: tokens,
+    );
+  }
+
+  /// 子 Agent 完成 → 作为一条 system 消息进入主上下文（主 Agent 下一轮可见）。
+  void _onSubAgentFinished(
+    SubAgentTask task,
+    List<Map<String, dynamic>> messages,
+  ) {
+    if (task.status == SubAgentStatus.cancelled) return;
+    final body = (task.result ?? task.error ?? '').trim();
+    const maxBody = 8000;
+    final clipped = body.length > maxBody
+        ? '${body.substring(0, maxBody)}\n…（结果过长已截断，'
+              '需要细节可用 toolshell_agent_status(id: "${task.id}", include_result: true) 或追问）'
+        : body;
+
+    messages.add({
+      'role': 'system',
+      'content': '[子 Agent 完成] ${task.id}「${task.title}」\n'
+          '状态: ${task.status.name}｜用时: ${task.duration?.inSeconds ?? 0}s｜'
+          '工具调用: ${task.toolCalls}｜估算 token: ${task.tokens}\n'
+          '--- 结果 ---\n$clipped',
+    });
+    AppLogger.instance.log(
+      '[SubAgent] ${task.id} 完成并回灌主上下文: '
+      'status=${task.status.name}, chars=${body.length}',
+    );
+  }
+
+  /// 子 Agent 的 system prompt：独立、自包含、不许再派生。
+  String _subAgentSystemPrompt(SubAgentTask task) =>
+      '你是主 Agent 派生出的**子 Agent**，负责一个独立子任务。\n'
+      '任务：${task.title}\n'
+      '能力：${task.mode == SubAgentMode.read ? "只读（read/search），不能修改任何文件" : "可读写/可执行命令"}，'
+      '工作目录：见下。\n'
+      '规则：\n'
+      '- 你看不到主 Agent 与用户的对话，只能依据本任务说明工作；信息不足就说明缺什么，不要瞎猜。\n'
+      '- 不要派生新的子 Agent（没有这个工具）。\n'
+      '- 不要向用户提问（没有人会回答你），需要用户决策的地方写进结果里。\n'
+      '- 完成后只输出**结果本身**：结论、关键证据（文件路径:行号）、以及必要时的最小代码/补丁。\n'
+      '- 输出用中文，结构清晰，不要复述过程。';
+
   /// 若 [sourceDir] 位于当前工作目录的 `.toolshell/` 下，则删除它并返回 true；
   /// 否则不动并返回 false。用于 /skill-cti 安装后清理临时 staging 目录。
   ///
@@ -1117,24 +1621,26 @@ class AgentContextBuilder {
         '不要自行拼接其他绝对路径。\n\n---\n',
       );
 
-      final tsPrompt = await rootBundle.loadString(
-        'assets/default_skills/toolshell/SKILL.md',
+      // 内置元技能的 SKILL.md 也带 YAML frontmatter（name/description 是硬性要求，
+      // 四个内置技能同样得合规），注入前把那段剥掉，只喂正文。
+      final tsPrompt = stripFrontmatter(
+        await rootBundle.loadString('assets/default_skills/toolshell/SKILL.md'),
       );
       // 加一句框定：这是"能力说明"，避免模型把它当成自我身份来源。
       parts.add('\n\n---\n# 能力说明: ToolShell（你的文件/命令执行能力，不是你的身份）\n$tsPrompt');
 
-      final schPrompt = await rootBundle.loadString(
-        'assets/default_skills/schedule/SKILL.md',
+      final schPrompt = stripFrontmatter(
+        await rootBundle.loadString('assets/default_skills/schedule/SKILL.md'),
       );
       parts.add('\n\n---\n# 元技能: Schedule\n$schPrompt');
 
-      final sysPrompt = await rootBundle.loadString(
-        'assets/default_skills/system/SKILL.md',
+      final sysPrompt = stripFrontmatter(
+        await rootBundle.loadString('assets/default_skills/system/SKILL.md'),
       );
       parts.add('\n\n---\n# 元技能: System\n$sysPrompt');
 
-      final officePrompt = await rootBundle.loadString(
-        'assets/default_skills/office/SKILL.md',
+      final officePrompt = stripFrontmatter(
+        await rootBundle.loadString('assets/default_skills/office/SKILL.md'),
       );
       parts.add('\n\n---\n# 元技能: Office\n$officePrompt');
     } else {
@@ -1148,76 +1654,81 @@ class AgentContextBuilder {
     return parts.join();
   }
 
-  /// 构建 system prompt 的用户技能区（基于 SkillInjector 相关性路由）。
+  /// 构建 system prompt 的用户技能区（渐进披露，两层）。
   ///
-  /// 使用统一的 [SkillInjector] API 对当前用户输入进行相关性匹配，
-  /// 只注入相关的 skill（最多 10 个），避免 token 浪费。
-  /// **特别处理**：项目级技能（.toolshell/skills/）始终全部注入，不参与相关性筛选。
-  /// 每次载入的 skill 会打印到终端方便调试验证。
+  /// 1. **索引层（常驻）**：所有激活技能的 `name` + `description`，一行一条，
+  ///    约 20~40 token/条。让模型知道"有哪些能力"，但不背正文；
+  /// 2. **正文层（按轮）**：只注入本轮相关性最高的
+  ///    [SkillInjector.autoInjectLimit] 个技能正文。下一轮重新匹配，
+  ///    用不上的技能自然消失（这就是"卸载"）；需要时模型还可以用
+  ///    `toolshell_skill_load(name=…)` 现拉某个技能的正文。
+  ///
+  /// 之前的实现是"所有激活技能正文全量塞进 system prompt，且整个会话不换"，
+  /// 十几个技能就是上万 token 常驻，直接吃掉上下文和 prompt cache。
   Future<String> _buildSkillsSection({
     String userInput = '',
     List<Map<String, dynamic>>? existingMessages,
     MemoryManager? memoryManager,
   }) async {
     final registry = _ref.read(skillRegistryProvider);
-    final allSkills = _collectAllSkills().where((s) => s.isActive).toList();
+    final activeSkills = _collectAllSkills().where((s) => s.isActive).toList();
+    if (activeSkills.isEmpty) return '';
 
-    if (allSkills.isEmpty) return '';
-
-    // 分离全局技能和项目级技能
-    final globalSkills = _ref.read(skillsProvider).valueOrNull ?? const [];
-    final globalSkillNames = globalSkills.map((s) => s.name).toSet();
-
-    final globalActive = allSkills
-        .where((s) => globalSkillNames.contains(s.name))
-        .toList();
-    final projectActive = allSkills
-        .where((s) => !globalSkillNames.contains(s.name))
-        .toList();
+    _skillInjector ??= SkillInjector(
+      registry: registry,
+      memoryManager: memoryManager,
+      source: 'Chat',
+    );
 
     final promptParts = <String>[];
 
-    // 1. 项目级技能：始终全部注入（为当前项目定制的，必须可用）
-    if (projectActive.isNotEmpty) {
-      print(
-        '[SKILL] 项目级技能(始终注入): ${projectActive.map((s) => s.name).join(", ")}',
-      );
-      AppLogger.instance.log(
-        '[SkillInjection] 项目级技能: ${projectActive.map((s) => s.name).join(", ")} (始终注入)',
-      );
-      for (final skill in projectActive) {
-        final prompt = await registry.loadSkillPrompt(skill);
-        promptParts.add('\n\n---\n# 技能: ${skill.name}\n$prompt');
-      }
-    }
+    // 1) 索引：全局 + 项目级全都列（只名字与用途）
+    promptParts.add(_skillInjector!.buildSkillIndex(activeSkills));
 
-    // 2. 全局技能：按相关性路由
-    if (globalActive.isNotEmpty) {
-      // 初始化/复用 SkillInjector
-      _skillInjector ??= SkillInjector(
-        registry: registry,
-        memoryManager: memoryManager,
-        source: 'Chat',
-      );
-
-      // 提取最近上下文
-      final recentContext = _extractRecentContext(existingMessages);
-
-      // 统一调用 SkillInjector
+    // 2) 正文：新命中的技能加载进 lifecycle；已加载且最近还在用的技能继续保持
+    //    （连续若干轮没用到 → 打标记 → 下一次 LLM 请求前由
+    //     SkillLifecycleHook 真正删掉，这就是"可卸载"）。
+    if (userInput.trim().isNotEmpty) {
+      final notLoaded = activeSkills
+          .where((s) => !_skillLifecycle.isLoaded(s.name))
+          .toList();
       final injection = await _skillInjector!.inject(
         userInput: userInput,
-        skillPool: globalActive,
-        context: recentContext,
-        forceAll: userInput.isEmpty,
+        skillPool: notLoaded,
+        context: _extractRecentContext(existingMessages),
+        maxSkills: SkillInjector.autoInjectLimit,
       );
-
-      if (injection.isNotEmpty) {
-        promptParts.add(injection.systemPrompt);
+      for (final scored in injection.matched) {
+        final body = await registry.loadSkillPrompt(scored.skill);
+        if (body.trim().isEmpty) continue;
+        _skillLifecycle.load(
+          name: scored.skill.name,
+          path: scored.skill.path,
+          body: body,
+        );
+      }
+      if (injection.matched.isNotEmpty) {
+        AppLogger.instance.log(
+          '[SkillInjection] 本轮加载 ${injection.matched.length} 个技能: '
+          '${injection.matched.map((s) => s.skill.name).join(", ")}',
+        );
       }
     }
 
+    // 3) 已加载技能的正文块（跨轮保持，直到被卸载）
+    final bodies = _skillLifecycle.buildBodiesSection();
+    if (bodies.isNotEmpty) promptParts.add(bodies);
+
+    if (promptParts.isEmpty) return '';
     return promptParts.join();
   }
+
+  /// 只重建「技能区」，供 chat_provider 每轮刷新 system prompt 用。
+  ///
+  /// 每轮只替换这一段（稳定前缀与工具定义保持不动），既能让技能随话题
+  /// 进/出，又不会每轮重建整个 AgentContext。
+  Future<String> buildSkillsPrompt({String userInput = ''}) =>
+      _buildSkillsSection(userInput: userInput);
 
   /// 从消息历史中提取最近 2 轮用户/助手内容作为辅助上下文
   List<String> _extractRecentContext(List<Map<String, dynamic>>? messages) {

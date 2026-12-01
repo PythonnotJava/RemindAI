@@ -6,6 +6,7 @@ import '../agent/hooks/memory_store_hook.dart';
 import '../agent/message_pipeline.dart';
 import '../agent/tool_middleware.dart';
 import '../agent/tool_pipeline.dart';
+import '../agent/transformers/compaction_policy.dart';
 import '../agent/transformers/context_compactor.dart';
 import '../db/daos/memory_dao.dart';
 import '../db/tables/model_cards.dart';
@@ -349,8 +350,19 @@ class ServerSessionBuilder {
           // contextWindow 为 0 时，ContextCompactor 用 128K 兜底
           contextWindow: card.contextWindow,
           modelName: card.modelId,
-          // 输出预留跟模型卡走，避免阈值仍按 12.8K 预留导致触发过晚
+          // 输出预留跟模型卡走，避免阈值仍按固定值预留导致触发过晚
           maxOutputTokens: card.maxOutputTokens,
+          // 保真档位 / 节奏来自设置；默认值时不传（沿用历史行为）
+          policyOverride: CompactionPolicy.fromSettingsOrNull(
+            contextWindow: card.contextWindow > 0 ? card.contextWindow : 128000,
+            outputReserve: card.maxOutputTokens > 0
+                ? card.maxOutputTokens
+                : kDefaultMaxOutputTokens,
+            fidelityName:
+                _ref.read(settingsProvider).valueOrNull?.compactionFidelity,
+            cadenceName:
+                _ref.read(settingsProvider).valueOrNull?.compactionCadence,
+          ),
           // 自学习：按 (baseUrl, model) 记住这条通道的实际容量
           capacityKey: ContextCapacityRegistry.keyOf(card.baseUrl, card.modelId),
           autoCapacity: ContextCapacityRegistry.instance.resolveCapForKey(

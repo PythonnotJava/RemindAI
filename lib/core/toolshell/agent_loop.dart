@@ -1,7 +1,9 @@
 import 'dart:async';
+import '../agent/transformers/content_policy.dart';
 import 'dart:convert';
 import 'dart:math' as math;
 import '../llm/llm_client.dart';
+import '../llm/llm_retry_policy.dart';
 import '../agent/agent_hook.dart';
 import '../agent/message_pipeline.dart';
 import '../agent/tool_middleware.dart';
@@ -460,6 +462,8 @@ class AgentLoop {
       var completed = StreamComplete(content: null, finishReason: 'stop');
       var llmAttempt = 0;
       var contextOverflowRetries = 0;
+      // v3.32：传输层 / 上游重试计数（与本轮的截断自愈 `llmAttempt` 分开）
+      var transportRetries = 0;
       var attemptMessages = effectiveMessages;
       int? attemptMaxTokens;
       final roundContent = StringBuffer();
@@ -521,6 +525,46 @@ class AgentLoop {
             }
           }
 
+          /*
+           * v3.32：**传输层断连 / 上游 5xx 也重试**（与 Fiveyu 同口径）。
+           *
+           * 以前这里只有"上下文超限 → 压缩重试"一条路，网络抖一下、上游回 503 就直接判死，
+           * 用户看到的是「错误：LLM 调用失败」+「循环错误：…」，整轮白跑。
+           *
+           * 只有"一个字都没吐"才重发（与截断自愈同一前提）：
+           * 吐过正文就得走续写逻辑，否则会得到两份不连续内容。
+           */
+          final failureText = e.toString();
+          final retryKind = classifyFailure(failureText);
+          if (retryKind != RetryKind.none && roundContent.isEmpty) {
+            final budget = retryBudgetOf(retryKind);
+            if (transportRetries < budget) {
+              transportRetries++;
+              final waitMs = backoffOf(retryKind, transportRetries);
+              final label = switch (retryKind) {
+                RetryKind.upstream => '上游暂时不可用',
+                RetryKind.connectTimeout => '连接超时',
+                RetryKind.transport => '连接中断',
+                RetryKind.none => '',
+              };
+              AppLogger.instance.log(
+                '[AgentLoop] LLM 调用失败（$label），第 $transportRetries/$budget 次重发'
+                '（退避 ${waitMs}ms）: '
+                '${failureText.length > 200 ? '${failureText.substring(0, 200)}…' : failureText}',
+              );
+              AppLogger.instance.log('[AgentLoop] StackTrace: $stackTrace');
+              await Future<void>.delayed(Duration(milliseconds: waitMs));
+              continue;
+            }
+            // 预算用尽：把"重试过 + 是谁的问题"写清楚，别让用户以为自己配置错了
+            AppLogger.instance.log('[AgentLoop] StackTrace: $stackTrace');
+            yield AgentError(
+              'LLM 调用失败: $failureText${retrySuffix(retryKind, transportRetries)}',
+            );
+            if (messages.isNotEmpty) messages.removeLast();
+            return;
+          }
+
           AppLogger.instance.log('[AgentLoop] StackTrace: $stackTrace');
           yield AgentError('LLM 调用失败: $e');
           if (messages.isNotEmpty) messages.removeLast();
@@ -534,6 +578,9 @@ class AgentLoop {
           return;
         }
         completed = attemptResult;
+        // v3.32：这一轮真正拿到完整响应 ⇒ 传输层重试预算复原
+        // （否则整轮共用一份预算，前面的偶发抖动会把后面的机会吃光）
+        transportRetries = 0;
 
         // ─── 用上游实测 usage 向上校准容量（模型卡填小/起点猜低时纠正）───
         _findCompactor()?.observeUsage(attemptResult.usage?.promptTokens);
@@ -748,11 +795,13 @@ class AgentLoop {
           final tc = toolCalls[i];
           final result = results[i];
           yield AgentToolResult(tc.id, result);
-          messages.add({
+          // 工具输出显式标 aggregate：可以进摘要器，但结构化要点
+          // （端点、编号、带单位的数值）必须先落进事实账本。
+          messages.add(withPolicy({
             'role': 'tool',
             'tool_call_id': tc.id,
             'content': result,
-          });
+          }, ContentPolicy.aggregate));
           execBudget?.recordToolCalls(_toolCallWeight(tc.name, tc.arguments));
           for (final visualEvent in _visualEvents(tc.name, result)) {
             yield visualEvent;
@@ -767,11 +816,13 @@ class AgentLoop {
           final result = await _runToolSafely(tc);
           yield AgentToolResult(tc.id, result);
 
-          messages.add({
+          // 工具输出显式标 aggregate：可以进摘要器，但结构化要点
+          // （端点、编号、带单位的数值）必须先落进事实账本。
+          messages.add(withPolicy({
             'role': 'tool',
             'tool_call_id': tc.id,
             'content': result,
-          });
+          }, ContentPolicy.aggregate));
           execBudget?.recordToolCalls(_toolCallWeight(tc.name, tc.arguments));
           for (final visualEvent in _visualEvents(tc.name, result)) {
             yield visualEvent;
@@ -1084,12 +1135,13 @@ class AgentLoop {
         return transformer.effectiveThreshold;
       }
     }
-    // 默认：可用输入空间的 60%
-    // 可用输入 = contextWindow - maxOutputTokens (12.8K)
-    // 例如：128K - 12.8K = 115.2K → 115.2K * 0.60 = 69.1K
+    // 兜底（pipeline 里没装 ContextCompactor 时）：与压缩器同一套口径
+    // 可用输入 = 窗口(未配则 128K 兜底) - 输出预留(预留封顶为窗口的一半)
+    // 例如：128K 窗口 → 预留夹到 64K → 可用输入 64K → 64K * 0.45 = 28.8K
     final ctx = contextWindow > 0 ? contextWindow : 128000;
-    final availableInput = ctx - 12800;
-    return (availableInput * 0.60).toInt();
+    final reserve = math.min(kDefaultMaxOutputTokens, (ctx * 0.5).toInt());
+    final availableInput = math.max(1, ctx - reserve);
+    return (availableInput * kCompactorDefaultThresholdRatio).toInt();
   }
 
   // ─── 工具调用配对验证（防御层 3/3）───────────────────────────

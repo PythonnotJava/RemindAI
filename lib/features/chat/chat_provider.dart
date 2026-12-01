@@ -321,7 +321,6 @@ class ChatNotifier extends StateNotifier<ChatState> {
   /// 上一次构建上下文时激活的用户技能签名。
   /// 用于检测会话中途技能集合变化，决定是否刷新 system prompt 的技能区。
   /// null 表示尚未捕获（首条消息时初始化）。
-  String? _activeSkillSig;
 
   /// 上次扫描项目技能目录时记录的 mtime，用于轻量变化检测。
   /// 已有 AgentContext 缓存时，只在此时间戳变化时才执行完整重扫，
@@ -340,7 +339,8 @@ class ChatNotifier extends StateNotifier<ChatState> {
   /// - 新建会话 (newConversation)
   /// - 加载历史会话 (loadConversation)
   /// - 显式切换模型 (switchModel)
-  /// 其他情况(如技能变化)由 _activeSkillSig 机制处理，不需要重建整个 context。
+  /// 其他情况（如技能开关变化、本轮命中的技能不同）只重建 system prompt
+  /// 末尾的「技能区」，不需要重建整个 context。
   AgentContext? _cachedAgentContext;
   AgentContextBuilder? _cachedContextBuilder;
 
@@ -412,7 +412,6 @@ class ChatNotifier extends StateNotifier<ChatState> {
     _imageFiles.clear();
     _imageNotices.clear();
     _ref.read(sessionImageRegistryProvider).clear();
-    _activeSkillSig = null;
     _projectSkillsDirMtime = null;
     _cachedAgentContext = null;
     _cachedContextBuilder = null;
@@ -431,7 +430,6 @@ class ChatNotifier extends StateNotifier<ChatState> {
     _agentMessages.clear();
     _imageFiles.clear();
     _imageNotices.clear();
-    _activeSkillSig = null;
     _projectSkillsDirMtime = null;
     _cachedAgentContext = null;
     _cachedContextBuilder = null;
@@ -1230,29 +1228,24 @@ class ChatNotifier extends StateNotifier<ChatState> {
     // 其 SKILL.md 引导文字不会进入上下文，导致"有工具却不知如何用"。
     // 这里仅在"激活技能集合发生变化"时替换 system 消息的技能区，
     // 保留专家角色与元技能前缀；技能未变则保持原样以维护 LLM 的 prompt cache。
-    final currentSig = contextBuilder.computeSkillSignature();
-    if (_activeSkillSig == null) {
-      // 首条消息：记录基线签名，不触发刷新
-      _activeSkillSig = currentSig;
-      print('[SKILL] 会话基线技能签名: ${currentSig.isEmpty ? "(无激活技能)" : currentSig}');
-    } else if (currentSig != _activeSkillSig &&
-        _agentMessages.isNotEmpty &&
+    // ─── 每轮刷新技能区（渐进披露 / 可卸载）───
+    // 技能索引常驻（便宜），正文只放"本轮相关"的少量技能：上一轮用过但
+    // 这轮不相关的技能会自然退出上下文，不会像以前那样整个会话常驻。
+    // 只替换 system prompt 末尾的技能区，稳定前缀与工具定义不动。
+    if (_agentMessages.isNotEmpty &&
         _agentMessages.first['role'] == 'system') {
-      print('[SKILL] ⟳ 检测到技能变化，刷新 system prompt');
-      print(
-        '[SKILL]   旧签名: ${_activeSkillSig!.isEmpty ? "(无)" : _activeSkillSig}',
+      final newSection = await contextBuilder.buildSkillsPrompt(
+        userInput: input,
       );
-      print('[SKILL]   新签名: ${currentSig.isEmpty ? "(无)" : currentSig}');
-      _agentMessages.first['content'] =
-          '${agentContext.systemPromptPrefix}${agentContext.skillsSection}';
-      _activeSkillSig = currentSig;
-      print(
-        '[SKILL]   ✓ 已注入技能引导，system prompt 长度=${(_agentMessages.first['content'] as String).length}',
-      );
-    } else {
-      print(
-        '[SKILL] 技能签名未变，保持 prompt cache: ${currentSig.isEmpty ? "(无激活技能)" : currentSig}',
-      );
+      final newContent = '${agentContext.systemPromptPrefix}$newSection';
+      final oldContent = _agentMessages.first['content'];
+      if (oldContent != newContent) {
+        _agentMessages.first['content'] = newContent;
+        final oldLength = oldContent is String ? oldContent.length : 0;
+        print('[SKILL] ⟳ 技能区刷新: $oldLength → ${newContent.length} 字符');
+      } else {
+        print('[SKILL] 技能区未变，保持 prompt cache');
+      }
     }
 
     // hooks: onSessionStart (仅首次发送时触发)
@@ -1494,6 +1487,8 @@ class ChatNotifier extends StateNotifier<ChatState> {
         snapshot: final snapshot,
       ):
         _flushStreamBuffer();
+        // v3.34：先保住已渲染的正文，再追加"任务完成"总结（否则正文被总结替换）
+        _preserveStreamedText(conversationId);
         final usage = snapshot == null
             ? ''
             : '（已用 ${snapshot.usedRounds} 轮 / ${snapshot.usedToolCalls} 次调用）';
@@ -1544,6 +1539,8 @@ class ChatNotifier extends StateNotifier<ChatState> {
       ):
         // 预算耗尽不再"静默换轮"：给出检查点摘要 + 明确归因 + 追加预算入口
         _flushStreamBuffer();
+        // v3.34：先保住已渲染的正文（预算耗尽 ≠ 之前的产出作废）
+        _preserveStreamedText(conversationId);
         final exhaustedMsg = ChatMessage.assistant(
           _buildBudgetStopMessage(
             reason: reason,
@@ -1571,9 +1568,28 @@ class ChatNotifier extends StateNotifier<ChatState> {
         );
       case LoopAbort(iteration: final iter, reason: final reason):
         _flushStreamBuffer();
+        /*
+         * v3.34：**中止也保留已渲染的正文**。
+         *
+         * 以前直接 `streamingText: ''` 再塞一条"❌ Loop 放弃"的提示 —— 用户点了停止，
+         * 屏幕上已经画出来的内容（表格/代码块/图）会**整段消失**，只剩一句放弃原因。
+         * 现在：正文先作为正常消息保存，放弃原因另起一条。
+         */
+        final abortedText = state.streamingText;
+        if (abortedText.isNotEmpty) {
+          final keptMsg = ChatMessage.assistant(
+            abortedText,
+            thinkingContent: state.streamingThinking.isNotEmpty ? state.streamingThinking : null,
+            attachments: _collectImageAttachments(),
+          );
+          state = state.copyWith(messages: [...state.messages, keptMsg]);
+          _conversationsDao.saveMessage(conversationId, keptMsg);
+          AppLogger.instance.log(
+            '[ChatProvider] LoopAbort：已保留已生成的正文 ${abortedText.length} 字',
+          );
+        }
         final abortMsg = ChatMessage.assistant(
           '─── ❌ Loop 放弃 (第 $iter 轮) ───\n\n原因：$reason',
-          attachments: _collectImageAttachments(),
         );
         _imageFiles.clear();
         _imageNotices.clear();
@@ -1581,6 +1597,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
           messages: [...state.messages, abortMsg],
           isLoading: false,
           streamingText: '',
+          streamingThinking: '',
           activeToolCalls: [],
           loopRunning: false,
           loopIteration: 0,
@@ -1841,7 +1858,6 @@ class ChatNotifier extends StateNotifier<ChatState> {
         _flushThinkingBuffer();
         AppLogger.instance.log('[ChatProvider] AgentError: $message');
 
-        final hasContent = state.streamingText.isNotEmpty;
         final hasThinking = state.streamingThinking.isNotEmpty;
         final hasToolCalls = state.activeToolCalls.isNotEmpty;
 
@@ -1861,20 +1877,46 @@ class ChatNotifier extends StateNotifier<ChatState> {
               '\n\n📋 **已执行的工具调用**（共 ${state.activeToolCalls.length} 次）：\n$statsText';
         }
 
-        // 构建错误总结消息
+        /*
+         * v3.34：**已流出的正文照原样留下，错误另起一条**。
+         *
+         * 以前这里把 `state.streamingText` 塞进"⚠️ LLM 响应异常中断"的总结里，然后清空 —— 
+         * 用户看到的渲染（表格、代码块、图）全被一句总结替换掉，等于"突然就没了"。
+         * 现在：正文作为一条正常的 assistant 消息保存（渲染不变），错误单独一条提示。
+         */
+        final streamedText = state.streamingText;
+        if (streamedText.isNotEmpty) {
+          final keptMsg = ChatMessage.assistant(
+            streamedText,
+            thinkingContent: hasThinking ? state.streamingThinking : null,
+            toolCalls: () {
+              final calls = state.activeToolCalls.map((tc) {
+                return ChatToolCall(id: tc.id, name: tc.name, arguments: tc.arguments);
+              }).toList();
+              return calls.isEmpty ? null : calls;
+            }(),
+            attachments: _collectImageAttachments(),
+          );
+          state = state.copyWith(messages: [...state.messages, keptMsg]);
+          _conversationsDao.saveMessage(conversationId, keptMsg);
+          AppLogger.instance.log(
+            '[ChatProvider] AgentError：已保留已生成的正文 ${streamedText.length} 字（照原样渲染）',
+          );
+        }
+
+        // 错误本身单独一条（不覆盖上面那条正文）
         final errorSummary =
             '''
-⚠️ **LLM 响应异常中断**
-
-$message
-${hasContent ? '\n\n**已生成的部分内容：**\n\n${state.streamingText}' : ''}$toolCallsSection
-
-💡 **建议：**
-- 检查模型的 max_tokens 设置（可能输出超限）
-- 减少工具调用数量或简化任务
-- 检查网络连接和代理设置
-- 尝试重新发送消息
-'''
+|⚠️ **LLM 响应异常中断**
+|
+|$message$toolCallsSection
+|
+|💡 **建议：**
+|- 检查模型的 max_tokens 设置（可能输出超限）
+|- 减少工具调用数量或简化任务
+|- 检查网络连接和代理设置
+|- 尝试重新发送消息
+|'''
                 .trim();
 
         // 保存工具调用记录
@@ -2242,6 +2284,30 @@ ${hasContent ? '\n\n**以下是已完成的部分内容：**\n\n${state.streamin
   }
 
   /// 把本轮生成的图片转成可持久化的消息附件。
+  /// v3.34：**把已流出的正文单独存成一条消息**（保留原渲染），返回是否真的存了。
+  ///
+  /// 为什么需要：Loop 的终态（完成/预算耗尽/放弃）原来直接 `streamingText: ''` 再塞一条总结，
+  /// 屏幕上已经画出来的正文（表格/代码块/图）会被总结替换 —— 用户以为"刚才的内容没了"。
+  /// 现在正文先落地，总结另起一条。
+  bool _preserveStreamedText(int conversationId) {
+    _flushStreamBuffer();
+    final text = state.streamingText;
+    if (text.isEmpty) return false;
+    final msg = ChatMessage.assistant(
+      text,
+      thinkingContent: state.streamingThinking.isNotEmpty ? state.streamingThinking : null,
+      attachments: _collectImageAttachments(),
+    );
+    state = state.copyWith(
+      messages: [...state.messages, msg],
+      streamingText: '',
+      streamingThinking: '',
+    );
+    _conversationsDao.saveMessage(conversationId, msg);
+    AppLogger.instance.log('[ChatProvider] 已保留已生成正文 ${text.length} 字（不被终态提示覆盖）');
+    return true;
+  }
+
   List<FileAttachment> _collectImageAttachments() {
     final result = <FileAttachment>[];
     for (final path in _imageFiles) {
@@ -2402,7 +2468,6 @@ ${hasContent ? '\n\n**以下是已完成的部分内容：**\n\n${state.streamin
     _subscription?.cancel();
     _fireSessionEnd();
     _agentMessages.clear();
-    _activeSkillSig = null;
     _projectSkillsDirMtime = null;
     _ref.read(sessionImageRegistryProvider).clear();
     state = const ChatState();

@@ -54,7 +54,7 @@ RemindAI's Skill System uses a **four-layer architecture**, each with independen
 | Layer | Name | Storage | Lifecycle | Description |
 |-------|------|---------|-----------|-------------|
 | **L1** | Default Meta-Skills | `assets/default_skills/` | Global, shipped with app | ToolShell, Schedule, System — the three core meta-skills forming AI's fundamental capabilities: file I/O, command execution, task planning, environment probing |
-| **L2** | User Global Skills | `Skills/` | Global, user-toggled | Imported via ZIP or created with `/skill-cti`; reusable across projects. Format: `SKILL.md` + `tools.json` |
+| **L2** | User Global Skills | `Skills/` | Global, user-toggled | Imported via ZIP or created with `/skill-cti`; reusable across projects. Format: `SKILL.md` (with required `name` / `description` frontmatter) + `tools.json` |
 | **L3** | Workspace Temp Skills | `.toolshell/skills/` | Per workspace, always active | AI creates on-demand during guidance; solidifies workflows for the current project; disappears when switching directories — **never pollutes global skills** |
 | **L4** | AI Self-Generated Skills 🧪 | (Planned) | Global, not yet implemented for safety | AI auto-generates skills from long-term conversation memory (e.g., if you frequently consult on operations research, AI distills a dedicated OR skill) and invokes it autonomously |
 
@@ -116,7 +116,7 @@ RemindAI's Skill System uses a **four-layer architecture**, each with independen
 | 🔄 Controllable AgentLoop | Think → Write → Test → Verify cyclic pipeline with long-conversation stutter prevention |
 | 🎨 Multi-Model | OpenAI/Anthropic/Gemini native + streaming reasoning chain + multimodal |
 | 🧩 Capability | Pluggable architecture, Custom → MCP → ToolShell three-tier routing |
-| 📦 Skills | Four-layer architecture (L1 meta / L2 global / L3 temp / L4 self-gen planned), SKILL.md + tools.json format, one-click ZIP import + batch import, command-based creation |
+| 📦 Skills | Four-layer architecture (L1 meta / L2 global / L3 temp / L4 self-gen planned), SKILL.md (required `name` / `description` frontmatter) + tools.json format, one-click ZIP import + batch import, command-based creation |
 | 🔍 Web Search | Tavily / Brave / Baidu AI Search, session-level toggle |
 | 📋 Schedule | SCHEDULE.md driven, P0/P1/P2 priority, AI proactive review |
 | 👤 Domain Experts | Preset/custom roles + dedicated system prompts |
@@ -159,6 +159,10 @@ Head to [Releases](https://github.com/PythonnotJava/RemindAI/releases) for pre-b
 # Requirements: Flutter SDK >= 3.12.1
 git clone https://github.com/PythonnotJava/RemindAI.git
 cd RemindAI
+
+# pubspec.yaml is the single source of truth for the version; after bumping it,
+# sync the Dart-side constant (test/settings/version_sync_test.dart guards them)
+dart run tool/sync_version.dart
 
 # Windows
 flutter build windows --release --tree-shake-icons --split-debug-info=./debug-info

@@ -1,3 +1,8 @@
+---
+name: schedule
+description: SCHEDULE.md 工作计划管理：待办的增删改查、P0-P2 优先级、进度与复盘。当用户提到计划、进度、任务、待办、下一步，或 schedule/todo 时使用。
+---
+
 # Schedule — 工作计划管理技能
 
 > SCHEDULE.md 是你的工作记忆。框架会自动将当前计划注入到对话上下文中，

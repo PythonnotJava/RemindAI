@@ -65,6 +65,12 @@ const Set<String> kAndroidToolNames = <String>{
 const Set<String> kRuntimeToolNames = <String>{
   'toolshell_run_parallel',
   'toolshell_install_skill',
+  'toolshell_skill_load',
+  'toolshell_skill_unload',
+  'toolshell_agent_spawn',
+  'toolshell_agent_status',
+  'toolshell_agent_wait',
+  'toolshell_agent_cancel',
   'toolshell_worktree_start',
   'toolshell_worktree_finish',
   'toolshell_worktree_checkpoint',

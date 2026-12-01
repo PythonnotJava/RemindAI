@@ -55,7 +55,7 @@ RemindAI 的 Skill 系统采用**四层架构**，每一层都有独立的存储
 | 层级 | 名称 | 存储位置 | 生命周期 | 说明 |
 |------|------|----------|----------|------|
 | **L1** | 默认元 Skill | `assets/default_skills/` | 全局，随应用发布 | ToolShell、Schedule、System 三个核心元技能，构成 AI 的基础操作能力：文件读写、命令执行、任务规划、环境探测 |
-| **L2** | 用户全局 Skill | `Skills/` | 全局，用户手动开关 | 用户通过 ZIP 导入或 `/skill-cti` 命令创建，可跨项目复用。格式为 `SKILL.md` + `tools.json` |
+| **L2** | 用户全局 Skill | `Skills/` | 全局，用户手动开关 | 用户通过 ZIP 导入或 `/skill-cti` 命令创建，可跨项目复用。格式为 `SKILL.md`（开头必须有 `name` / `description` frontmatter）+ `tools.json` |
 | **L3** | 工作目录临时 Skill | `.toolshell/skills/` | 跟随工作目录，恒定激活 | AI 在指导用户时按需创建，固化当前项目的临时流程，切目录即消失，**绝不污染全局技能库** |
 | **L4** | AI 自生成 Skill 🧪 | （规划中） | 全局，出于安全性暂未实现 | AI 根据长期对话记忆自动总结用户偏好（例如你常请教运筹优化问题，AI 自动沉淀为一个运筹优化专属技能），并自行调用 |
 
@@ -117,7 +117,7 @@ RemindAI 的 Skill 系统采用**四层架构**，每一层都有独立的存储
 | 🔄 可控 AgentLoop | 思考 → 编写 → 测试 → 验证 的循环流水线模式，长对话防卡顿优化 |
 | 🎨 多模型 | OpenAI/Anthropic/Gemini 原生适配 + 流式推理链 + 多模态 |
 | 🧩 Capability | 可插拔能力架构，Custom → MCP → ToolShell 三级路由 |
-| 📦 技能系统 | 四层架构 (L1 元技能 / L2 全局 / L3 临时 / L4 自生成规划中)，SKILL.md + tools.json 格式，ZIP 一键导入 + 批量导入，支持命令创建 |
+| 📦 技能系统 | 四层架构 (L1 元技能 / L2 全局 / L3 临时 / L4 自生成规划中)，SKILL.md（强制 `name` / `description` frontmatter）+ tools.json 格式，ZIP 一键导入 + 批量导入，支持命令创建 |
 | 🔍 Web 搜索 | Tavily / Brave / 百度智能搜索，会话级开关 |
 | 📋 Schedule | SCHEDULE.md 驱动，P0/P1/P2 优先级，AI 主动回顾 |
 | 👤 领域专家 | 预设/自定义角色 + 独立 system prompt |

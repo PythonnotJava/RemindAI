@@ -1,3 +1,8 @@
+---
+name: office
+description: 读写、生成、修改 Word(.docx) 与 Excel(.xlsx)，由内置 Python 引擎完成，不要临时写脚本解析办公文件。当用户要提取文档内容、生成报表或批量改表格时使用。
+---
+
 # Office 文档元技能
 
 用于读取/生成/修改 Word，以及读取 Excel。底层由 `assets/office_engine` 的 Python 引擎完成；不要让 LLM 临时写 Python 脚本解析办公文件。

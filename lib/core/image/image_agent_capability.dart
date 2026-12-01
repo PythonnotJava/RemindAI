@@ -4,9 +4,11 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../agent/agent_capability.dart';
+import '../agent/agent_hook.dart';
 import '../agent/tool_pipeline.dart';
 import '../logger/app_logger.dart';
 import 'image_agent_service.dart';
+import 'image_retry_guard.dart';
 import 'session_image_registry.dart';
 
 /// 画图子 Agent 能力。
@@ -39,6 +41,27 @@ class ImageAgentCapability extends AgentCapability {
 
   /// 会话级图片注册表，负责 ID ↔ 路径解析与图片上下文清单。
   final SessionImageRegistry registry;
+
+  /// 单次用户请求内允许的连续失败次数上限。
+  ///
+  /// 画图失败后模型常常原样重试，没有闸门就会一直试下去（每次都是完整的
+  /// 上游请求 + 退避等待）。到上限直接返回 `IMAGE_RETRY_LIMIT`，要求模型
+  /// 停下来向用户解释；用户发来新消息后计数重置。
+  static const int maxConsecutiveFailures = 5;
+
+  /// 连续失败计数（成功清零，用户发新消息也清零）。
+  final ImageRetryGuard _retryGuard = ImageRetryGuard(
+    maxFailures: maxConsecutiveFailures,
+  );
+
+  /// 用户发新消息 → 重置失败计数（新的意图值得再给几次机会）。
+  @override
+  List<AgentHook> get hooks => [
+    _ResetFailureStreakHook(onNewUserMessage: _retryGuard.reset),
+  ];
+
+  /// 供单测直接查看当前计数。
+  int get consecutiveFailures => _retryGuard.failures;
 
   ImageAgentCapability({
     required this.subCard,
@@ -147,6 +170,20 @@ class ImageAgentCapability extends AgentCapability {
     final prompt = (args['prompt'] as String?)?.trim() ?? '';
     if (prompt.isEmpty) {
       return _error('INVALID_ARGS', 'image_generate 缺少必需参数 prompt');
+    }
+
+    // 连续失败上限：出错后模型往往立刻原样重试，不设闸门就会一直烧下去
+    // （每次都是一次完整的上游请求 + 可能的退避等待）。
+    if (_retryGuard.exhausted) {
+      return _error(
+        'IMAGE_RETRY_LIMIT',
+        '画图已连续失败 ${_retryGuard.failures} 次（上限 ${_retryGuard.maxFailures}），'
+            '本次请求内不再重试。请停止调用 image_generate，改为向用户说明失败原因'
+            '（模型不支持/额度/网络/描述被拒等），并给出可选方案'
+            '（换画图模型、简化 prompt、或让用户稍后再试）。'
+            '用户发来新消息后可再次尝试。',
+        extra: {'max_attempts': maxConsecutiveFailures},
+      );
     }
 
     final mode = _normalizeMode(args['mode']);
@@ -266,6 +303,9 @@ class ImageAgentCapability extends AgentCapability {
         parentIds: uniqueIds,
       );
 
+      // 成功即清零连续失败计数
+      _retryGuard.reset();
+
       // 日志摘要：明确记录这次是子模型生成，还是子模型失败后主模型兜底。
       final inputIdsText = uniqueIds.isEmpty ? '-' : uniqueIds.join(',');
       if (outcome.fallbackUsed) {
@@ -301,20 +341,42 @@ class ImageAgentCapability extends AgentCapability {
             '如需继续修改，下一轮使用 mode=edit + input_image_ids:["$imageId"]。',
       });
     } catch (e) {
+      _retryGuard.recordFailure();
       AppLogger.instance.log(
-        '[ImageAgent] 画图失败: mode=$effectiveMode, '
+        '[ImageAgent] 画图失败(第 ${_retryGuard.failures}/${_retryGuard.maxFailures} 次): '
+        'mode=$effectiveMode, '
         'sub=${subCard?.modelId ?? '(不可用)'}, '
         'main=${mainCard?.modelId ?? '(无)'}, '
         'input_ids=${uniqueIds.isEmpty ? '-' : uniqueIds.join(',')}, '
         'error=${_logText(e.toString())}',
       );
+
+      final remaining = _retryGuard.remaining;
+      if (remaining <= 0) {
+        return _error(
+          'IMAGE_RETRY_LIMIT',
+          '画图连续失败 ${_retryGuard.maxFailures} 次，已停止重试。'
+              '错误详情：${e.toString()}\n'
+              '请不要再调用 image_generate，直接把失败原因和可选方案告诉用户。',
+          extra: {
+            'mode': effectiveMode,
+            'input_image_ids': uniqueIds,
+            'max_attempts': maxConsecutiveFailures,
+          },
+        );
+      }
+
       return _error(
         'IMAGE_GEN_FAILED',
-        e.toString(),
+        '${e.toString()}\n'
+            '（这是第 ${_retryGuard.failures} / ${_retryGuard.maxFailures} 次失败，'
+            '还可重试 $remaining 次。重试前请先更换思路：换模型、简化描述，或确认服务额度。）',
         extra: {
           'mode': effectiveMode,
           'input_image_ids': uniqueIds,
           'available_image_ids': registry.availableIds,
+          'attempts_used': _retryGuard.failures,
+          'attempts_remaining': remaining,
         },
       );
     }
@@ -386,5 +448,24 @@ class ImageAgentCapability extends AgentCapability {
       'detail': detail,
       ...?extra,
     });
+  }
+}
+
+/// 用户发来新消息时重置画图失败计数。
+///
+/// 计数本身是"单次请求内的连续失败"：模型在一轮里死磕到 5 次就停，
+/// 用户重新提要求（新消息）时应该重新给机会，否则一次失败会把整个会话锁死。
+class _ResetFailureStreakHook extends AgentHook {
+  _ResetFailureStreakHook({required this.onNewUserMessage});
+
+  final void Function() onNewUserMessage;
+
+  @override
+  Future<String?> onBeforeUserMessage(
+    String input,
+    List<Map<String, dynamic>> messages,
+  ) async {
+    onNewUserMessage();
+    return null;
   }
 }

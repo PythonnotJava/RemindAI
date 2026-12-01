@@ -123,6 +123,17 @@ class AppSettings {
   /// 只有主模型本身支持图片输出时才应为 true。
   final bool imageAgentFallbackToMain;
 
+  /// 上下文压缩的**保真档位**：'compact' / 'balanced' / 'faithful'。
+  ///
+  /// 这是压缩器唯一需要用户理解的旋钮——其余十几个数值由
+  /// `CompactionPolicy.derive()` 派生（见 compaction_policy.dart）。
+  /// 'balanced' 等于历史行为。
+  final String compactionFidelity;
+
+  /// 上下文压缩的**节奏**：'rare' / 'normal' / 'eager'。
+  /// 只影响触发比例（压得早/晚），不影响保真。
+  final String compactionCadence;
+
   const AppSettings({
     required this.databasePath,
     required this.historyPath,
@@ -145,6 +156,8 @@ class AppSettings {
     this.enterAction = 'send',
     this.imageAgentModelId = '',
     this.imageAgentFallbackToMain = false,
+    this.compactionFidelity = 'balanced',
+    this.compactionCadence = 'normal',
   });
 
   /// 向后兼容: 返回当前选中的嵌入模型配置。
@@ -180,6 +193,8 @@ class AppSettings {
     String? enterAction,
     String? imageAgentModelId,
     bool? imageAgentFallbackToMain,
+    String? compactionFidelity,
+    String? compactionCadence,
   }) {
     return AppSettings(
       databasePath: databasePath ?? this.databasePath,
@@ -204,6 +219,8 @@ class AppSettings {
       imageAgentModelId: imageAgentModelId ?? this.imageAgentModelId,
       imageAgentFallbackToMain:
           imageAgentFallbackToMain ?? this.imageAgentFallbackToMain,
+      compactionFidelity: compactionFidelity ?? this.compactionFidelity,
+      compactionCadence: compactionCadence ?? this.compactionCadence,
     );
   }
 
@@ -229,6 +246,8 @@ class AppSettings {
     'enterAction': enterAction,
     'imageAgentModelId': imageAgentModelId,
     'imageAgentFallbackToMain': imageAgentFallbackToMain,
+    'compactionFidelity': compactionFidelity,
+    'compactionCadence': compactionCadence,
   };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
@@ -282,6 +301,8 @@ class AppSettings {
       imageAgentModelId: json['imageAgentModelId'] as String? ?? '',
       imageAgentFallbackToMain:
           json['imageAgentFallbackToMain'] as bool? ?? false,
+      compactionFidelity: json['compactionFidelity'] as String? ?? 'balanced',
+      compactionCadence: json['compactionCadence'] as String? ?? 'normal',
     );
   }
 

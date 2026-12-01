@@ -87,6 +87,8 @@ class SkillInjector {
   /// [skillPool] 可选的技能池（所有可能被注入的技能）
   /// [context] 最近对话上下文（辅助匹配）
   /// [forceAll] 强制全量注入（忽略相关性，用于无法判断时的 fallback）
+  /// [maxSkills] 本轮最多注入几个技能的**正文**（默认路由上限；
+  ///   渐进披露场景下应传很小的值，例如 [SkillInjector.autoInjectLimit]）
   ///
   /// 返回 [SkillInjection]，包含拼装好的 prompt、tools、来源映射。
   Future<SkillInjection> inject({
@@ -94,6 +96,7 @@ class SkillInjector {
     required List<Skill> skillPool,
     List<String> context = const [],
     bool forceAll = false,
+    int? maxSkills,
   }) async {
     if (skillPool.isEmpty) return SkillInjection.empty;
 
@@ -136,7 +139,18 @@ class SkillInjector {
     final sourceMapping = <String, String>{};
     final promptParts = <String>[];
 
-    for (final scored in matched) {
+    // 正文很贵：默认只注入相关性最高的前 N 个，剩下的交给
+    // toolshell_skill_load 按需拉取（模型看了索引自己决定）。
+    final limit = maxSkills ?? SkillRouter.maxActiveSkills;
+    final selected = matched.length > limit ? matched.sublist(0, limit) : matched;
+    if (matched.length > limit) {
+      print(
+        '[$source] 本轮命中 ${matched.length} 个技能，按上限只注入前 $limit 个正文：'
+        '${selected.map((s) => s.skill.name).join(", ")}',
+      );
+    }
+
+    for (final scored in selected) {
       final skill = scored.skill;
 
       // 加载 tools.json
@@ -159,11 +173,40 @@ class SkillInjector {
     }
 
     return SkillInjection(
-      matched: matched,
+      matched: selected,
       systemPrompt: promptParts.join(),
       tools: tools,
       sourceMapping: sourceMapping,
     );
+  }
+
+  /// 单轮自动注入的技能正文上限。
+  ///
+  /// 正文（SKILL.md）动辄几百到几千 token，全量常驻会把上下文吃光。
+  /// 默认只自动注入相关性最高的前 3 个，其余由模型按索引
+  /// 通过 `toolshell_skill_load` 显式拉取。
+  static const int autoInjectLimit = 3;
+
+  /// 构造"技能索引"：只有 name + description（一行一条，约 20~40 token/条）。
+  ///
+  /// 这是渐进披露的第一层：索引常驻 system prompt，让模型知道"有哪些能力"；
+  /// 正文不入上下文，除非本轮匹配到、或模型主动用
+  /// `toolshell_skill_load(name=…)` 拉取。
+  String buildSkillIndex(List<Skill> skills) {
+    if (skills.isEmpty) return '';
+    final lines = <String>[];
+    for (final skill in skills) {
+      final desc = skill.description.trim().replaceAll(RegExp(r'\s+'), ' ');
+      final short = desc.length > 120 ? '${desc.substring(0, 120)}…' : desc;
+      final tag = skill.isProjectLevel ? '（项目级）' : '';
+      lines.add('- `${skill.name}`$tag：$short');
+    }
+    return '\n\n## 可用技能（索引）\n'
+        '下面是当前可用的技能，只列了名字与用途。'
+        '当某个技能与当前任务相关、需要它的完整步骤时，'
+        '调用 `toolshell_skill_load(name="技能名")` 取正文（可只取你需要的部分）；'
+        '本轮已自动加载的技能正文会直接出现在下面。\n'
+        '${lines.join('\n')}';
   }
 
   /// 将某个 skill pin 住（对话中被实际使用后，后续轮次始终注入）

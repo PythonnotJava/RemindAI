@@ -1,4 +1,5 @@
 import 'message_transformer.dart';
+import 'transformers/content_policy.dart';
 
 /// 消息变换管线
 ///
@@ -38,7 +39,8 @@ class MessagePipeline {
   Future<List<Map<String, dynamic>>> process(
     List<Map<String, dynamic>> messages,
   ) async {
-    if (_transformers.isEmpty) return messages;
+    // 即使没有变换器也要剥：标签可能由内容产生处直接写入，不经过任何变换器
+    if (_transformers.isEmpty) return stripInternalKeys(messages);
 
     // 深拷贝，避免变换器修改原始消息
     var result = messages.map((m) => Map<String, dynamic>.from(m)).toList();
@@ -49,6 +51,9 @@ class MessagePipeline {
       }
     }
 
-    return result;
+    // 最后一道闸：`policy` 这类内部键**绝不外泄**。
+    // 消息 map 会直接进请求体，严格网关遇到未知键会 400；
+    // 放在这里而不是各客户端里，是因为这一处覆盖全部 provider。
+    return stripInternalKeys(result);
   }
 }

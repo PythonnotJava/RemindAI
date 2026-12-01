@@ -30,9 +30,21 @@ void main() {
   });
 
   /// 构造一个最小合法技能 ZIP：根目录直接包含 SKILL.md。
-  String writeValidSkillZip(String fileName, {String skillMd = '# demo'}) {
+  ///
+  /// SKILL.md 必须带 YAML frontmatter（name + description 非空），否则
+  /// `importFromZip` 会按"不合法的技能"直接拒绝。默认 name 取 ZIP 文件名，
+  /// 与目录名保持一致。
+  String writeValidSkillZip(String fileName, {String? skillMd}) {
+    final name = p.basenameWithoutExtension(fileName);
+    final content =
+        skillMd ??
+        '---\n'
+            'name: $name\n'
+            'description: demo skill for $name\n'
+            '---\n'
+            '# demo\n';
     final archive = Archive();
-    final bytes = skillMd.codeUnits;
+    final bytes = content.codeUnits;
     archive.addFile(ArchiveFile('SKILL.md', bytes.length, bytes));
     final zipBytes = ZipEncoder().encode(archive);
     final zipPath = p.join(tempRoot.path, fileName);
@@ -128,14 +140,21 @@ void main() {
     });
 
     test('同名 ZIP 重复导入会覆盖旧技能目录（与单文件导入行为一致）', () async {
-      final zip1 = writeValidSkillZip('dup.zip', skillMd: '# v1');
+      final zip1 = writeValidSkillZip(
+        'dup.zip',
+        skillMd: '---\nname: dup\ndescription: v1\n---\n# v1\n',
+      );
       await registry.importFromZip(zip1);
 
-      final zip2 = writeValidSkillZip('dup.zip', skillMd: '# v2');
+      final zip2 = writeValidSkillZip(
+        'dup.zip',
+        skillMd: '---\nname: dup\ndescription: v2\n---\n# v2\n',
+      );
       final skill = await registry.importFromZip(zip2);
 
+      // loadSkillPrompt 返回的是剥掉 frontmatter 的正文
       final content = await registry.loadSkillPrompt(skill);
-      expect(content, '# v2');
+      expect(content.trim(), '# v2');
 
       final installed = await registry.listInstalled();
       expect(installed.where((s) => s.name == 'dup'), hasLength(1));

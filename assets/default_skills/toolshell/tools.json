@@ -255,6 +255,34 @@
   {
     "type": "function",
     "function": {
+      "name": "toolshell_skill_load",
+      "description": "按名字读取某个技能的 SKILL.md 正文。system prompt 里的「可用技能（索引）」只列了 name 与 description；当你判断某个技能对当前任务有用、需要它的完整步骤/脚本用法时，调用本工具把正文拉进上下文（过长会截断，并提示用 toolshell_read 续读）。用得着才加载，之后不相关的轮次不会再占上下文。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "description": "技能名（与索引里列出的名字一致）"}
+        },
+        "required": ["name"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "toolshell_skill_unload",
+      "description": "立刻卸载已加载的技能正文，释放上下文。技能正文在连续几轮都没被用到时会自动卸载；这个工具用于\"确定不再需要、想马上省 token\"的场景。传 name=\"*\" 卸载全部已加载技能。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "description": "技能名；传 \"*\" 表示全部卸载"}
+        },
+        "required": ["name"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "toolshell_run_js",
       "description": "执行JavaScript/TypeScript代码并返回结果。【重要】当用户要求用JS/TS/Node/Bun实现功能、画图、运行脚本时，你必须调用此工具实际执行代码，禁止仅输出代码文本。自动检测可用运行时(优先bun，其次node)。支持ESM语法(import/export)。自动检测echarts等图表库并注入无头渲染，图表会自动输出为PNG图片并返回路径，用![](路径)在回复中展示图片。纯文本结果直接引用stdout。",
       "parameters": {

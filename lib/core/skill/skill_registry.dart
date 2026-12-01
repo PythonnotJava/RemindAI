@@ -6,6 +6,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
+import '../logger/app_logger.dart';
+import 'skill_frontmatter.dart';
 import 'skill_model.dart';
 
 /// 技能注册表 - 管理技能的导入、删除、加载
@@ -14,6 +16,12 @@ class SkillRegistry {
 
   /// 技能存放目录。为空时回退到旧的默认位置 (应用支持目录/Skills)。
   final String skillsPath;
+
+  /// 全局技能是否已做过 frontmatter 修复（每个 registry 实例只做一次）。
+  bool _globalFrontmatterMigrated = false;
+
+  /// 已修复过 frontmatter 的项目技能目录。
+  final Set<String> _migratedWorkDirs = <String>{};
 
   SkillRegistry({this.skillsPath = ''});
 
@@ -41,6 +49,10 @@ class SkillRegistry {
 
   /// 列出所有已安装的技能
   Future<List<Skill>> listInstalled() async {
+    // 先把历史技能（旧版本导入、SKILL.md 没有 frontmatter）补齐一次，
+    // 否则新规则下它们会被判为不合法而"消失"。
+    await _ensureGlobalFrontmatter();
+
     final skillsDir = await getSkillsDir();
     final skills = <Skill>[];
 
@@ -82,13 +94,24 @@ class SkillRegistry {
     final dir = Directory(p.join(workDir, '.toolshell', 'skills'));
     if (!await dir.exists()) return [];
 
+    await _ensureProjectFrontmatter(dir, workDir);
+
     final skills = <Skill>[];
     await for (final entity in dir.list()) {
       if (entity is! Directory) continue;
       final skillMdFile = File(p.join(entity.path, 'SKILL.md'));
       if (!await skillMdFile.exists()) continue;
 
-      final name = p.basename(entity.path);
+      final dirName = p.basename(entity.path);
+      final parsed = parseSkillFrontmatter(await skillMdFile.readAsString());
+      if (!parsed.isValid) {
+        AppLogger.instance.log(
+          '[Skill] 跳过不合法技能 $dirName：${parsed.problem}',
+        );
+        continue;
+      }
+      final frontmatter = parsed.frontmatter!;
+      final name = frontmatter.name;
 
       // 统计工具数量（与 loadSkillTools 逻辑一致，支持多种格式）
       int toolCount = 0;
@@ -123,9 +146,9 @@ class SkillRegistry {
 
       skills.add(
         Skill(
-          id: 'project:$name',
+          id: 'project:$dirName',
           name: name,
-          description: '',
+          description: frontmatter.description,
           path: entity.path,
           toolCount: toolCount,
           isActive: true, // 项目技能恒定激活
@@ -155,17 +178,27 @@ class SkillRegistry {
     final commonPrefix = _detectCommonPrefix(archive);
 
     // 验证必需文件 (仅 SKILL.md 必须，tools.json 可选)
-    final hasSkillMd = archive.files.any(
-      (f) => f.isFile && _stripPrefix(f.name, commonPrefix) == 'SKILL.md',
-    );
+    ArchiveFile? skillMdEntry;
+    for (final f in archive.files) {
+      if (f.isFile && _stripPrefix(f.name, commonPrefix) == 'SKILL.md') {
+        skillMdEntry = f;
+        break;
+      }
+    }
 
-    if (!hasSkillMd) {
+    if (skillMdEntry == null) {
       throw Exception(
         '压缩包根目录缺少 SKILL.md 文件。请确认 SKILL.md 位于压缩包顶层'
         '或单层目录内（当前检测到的文件：'
         '${archive.files.where((f) => f.isFile).map((f) => f.name).take(5).join('、')} …）',
       );
     }
+
+    // SKILL.md 必须有合法的 YAML frontmatter（name + description 非空）
+    _assertValidFrontmatter(
+      utf8.decode(skillMdEntry.content as List<int>, allowMalformed: true),
+      source: 'ZIP 内的 SKILL.md',
+    );
 
     // 确定技能名称 (使用 ZIP 文件名)
     final skillName = p.basenameWithoutExtension(zipPath);
@@ -226,6 +259,11 @@ class SkillRegistry {
     if (!await srcSkillMd.exists()) {
       throw Exception('源目录缺少 SKILL.md，无法识别为技能: $sourceDir');
     }
+    // 安装前先校验 frontmatter，避免把半残技能装进全局库
+    _assertValidFrontmatter(
+      await srcSkillMd.readAsString(),
+      source: '源目录的 SKILL.md',
+    );
 
     final skillName = (name != null && name.trim().isNotEmpty)
         ? name.trim()
@@ -359,11 +397,14 @@ class SkillRegistry {
     return maxIndex + 1;
   }
 
-  /// 读取技能的 SKILL.md 内容
+  /// 读取技能的 SKILL.md **正文**（已剥掉 YAML frontmatter）
+  ///
+  /// 注入 system prompt 用的就是这段：frontmatter 里的 name/description 由
+  /// 注入方自己排版，正文里再出现一遍纯属浪费 token。
   Future<String> loadSkillPrompt(Skill skill) async {
     final file = File(p.join(skill.path, 'SKILL.md'));
     if (!await file.exists()) return '';
-    return file.readAsString();
+    return stripFrontmatter(await file.readAsString());
   }
 
   /// 解析技能的 tools.json
@@ -446,22 +487,35 @@ class SkillRegistry {
   // ─── 私有方法 ─────────────────────────────────────────────
 
   /// 从目录加载技能信息
+  ///
+  /// 强制要求 SKILL.md 的 YAML frontmatter 里有非空的 `name` 与 `description`；
+  /// 不合法就跳过（记日志），不让半残技能进上下文。
   Future<Skill?> _loadSkillFromDir(Directory dir) async {
     final skillMdFile = File(p.join(dir.path, 'SKILL.md'));
     final toolsJsonFile = File(p.join(dir.path, 'tools.json'));
 
-    // 只要求 SKILL.md 存在，tools.json 可选
+    // SKILL.md 必需，tools.json 可选
     if (!await skillMdFile.exists()) {
       return null;
     }
 
+    final parsed = parseSkillFrontmatter(await skillMdFile.readAsString());
+    if (!parsed.isValid) {
+      AppLogger.instance.log(
+        '[Skill] 跳过不合法技能 ${p.basename(dir.path)}：${parsed.problem}',
+      );
+      return null;
+    }
+    final frontmatter = parsed.frontmatter!;
+
     // 读取元数据
-    String id = p.basename(dir.path);
+    final dirName = p.basename(dir.path);
+    String id = dirName;
     bool isActive = true;
     DateTime installedAt = DateTime.now();
     int sortIndex = 0;
-    // 描述完全由用户编辑，默认无描述 (不再自动解析 SKILL.md / frontmatter)
-    String description = '';
+    // 描述以 SKILL.md 的 frontmatter 为准；用户手动改过的（.skill_meta.json）优先
+    String description = frontmatter.description;
 
     final metaFile = File(p.join(dir.path, '.skill_meta.json'));
     if (await metaFile.exists()) {
@@ -470,10 +524,18 @@ class SkillRegistry {
       id = meta['id'] as String? ?? id;
       isActive = meta['is_active'] as bool? ?? true;
       sortIndex = (meta['sort_index'] as num?)?.toInt() ?? 0;
-      description = (meta['description'] as String?)?.trim() ?? '';
+      final edited = (meta['description'] as String?)?.trim() ?? '';
+      if (edited.isNotEmpty) description = edited;
       if (meta['installed_at'] != null) {
         installedAt = DateTime.parse(meta['installed_at'] as String);
       }
+    }
+
+    if (frontmatter.name != dirName) {
+      AppLogger.instance.log(
+        '[Skill] 技能名与目录名不一致：frontmatter.name=${frontmatter.name}, dir=$dirName'
+        '（以 frontmatter 为准显示，目录名仍作为唯一标识）',
+      );
     }
 
     // 统计工具数量（与 loadSkillTools 逻辑一致，支持多种格式）
@@ -501,13 +563,65 @@ class SkillRegistry {
 
     return Skill(
       id: id,
-      name: p.basename(dir.path),
+      name: frontmatter.name,
       description: description,
       path: dir.path,
       toolCount: toolCount,
       isActive: isActive,
       installedAt: installedAt,
       sortIndex: sortIndex,
+    );
+  }
+
+  /// 校验 SKILL.md 的 frontmatter，不合法直接抛（导入/安装路径用它 fail fast）。
+  void _assertValidFrontmatter(String content, {required String source}) {
+    final parsed = parseSkillFrontmatter(content);
+    if (parsed.isValid) return;
+    throw Exception(
+      '$source 缺少合法的 YAML frontmatter：${parsed.problem}。\n'
+      '要求 name 与 description 都存在且非空：\n'
+      '---\n'
+      'name: my-skill\n'
+      'description: 一句话说明"什么时候该用这个技能"（用于相关性路由与技能页展示）\n'
+      '---\n'
+      '# 标题\n'
+      '正文……',
+    );
+  }
+
+  /// 一次性修复全局技能库里的历史技能。
+  ///
+  /// 旧版本导入的技能 SKILL.md 没有 frontmatter，新规则下会被判为不合法而
+  /// 加载不出来，所以列目录时顺手按"目录名 + 原有描述/正文首句"补一段。
+  Future<void> _ensureGlobalFrontmatter() async {
+    if (_globalFrontmatterMigrated) return;
+    _globalFrontmatterMigrated = true;
+    try {
+      final dir = await getSkillsDir();
+      final fixes = await fixAllSkillFrontmatter(dir);
+      _logFixes(fixes, scope: '全局技能');
+    } catch (e) {
+      AppLogger.instance.log('[Skill] 全局技能 frontmatter 自动修复失败(已忽略): $e');
+    }
+  }
+
+  /// 同上，针对某个工作目录下的项目级技能。
+  Future<void> _ensureProjectFrontmatter(Directory dir, String workDir) async {
+    if (!_migratedWorkDirs.add(workDir)) return;
+    try {
+      final fixes = await fixAllSkillFrontmatter(dir);
+      _logFixes(fixes, scope: '项目技能($workDir)');
+    } catch (e) {
+      AppLogger.instance.log('[Skill] 项目技能 frontmatter 自动修复失败(已忽略): $e');
+    }
+  }
+
+  void _logFixes(List<SkillFrontmatterFix> fixes, {required String scope}) {
+    final changed = fixes.where((f) => f.changed).toList();
+    if (changed.isEmpty) return;
+    AppLogger.instance.log(
+      '[Skill] $scope 自动补齐 frontmatter ${changed.length} 个: '
+      '${changed.map((f) => '${p.basename(f.skillDir)}(${f.action})').join(', ')}',
     );
   }
 

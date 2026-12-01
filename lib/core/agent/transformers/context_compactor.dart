@@ -7,6 +7,21 @@ import '../../logger/app_logger.dart';
 import '../../memory/memory_manager.dart';
 import '../../pet/pet_economy.dart';
 import '../message_transformer.dart';
+import 'compaction_hooks.dart';
+import 'compaction_metrics.dart';
+import 'content_policy.dart';
+import 'compaction_policy.dart';
+import 'summary_budget.dart';
+
+/// 所有模型统一的压缩阈值比例（相对「可用输入空间」）。
+///
+/// 早先按模型分档（gpt 0.40、其余 0.45），但触发点的真实约束是
+/// 「摘要 + 保真区 + 输出预留」三者之和，与模型品牌无关；统一到 0.45 后
+/// 阈值只随窗口与输出预留变化，行为可预测。
+///
+/// [ContextCompactor] 的模型表与 `AgentLoop._getEffectiveThreshold` 的兜底
+/// 路径共用本常量，避免两处各写一个数字。
+const double kCompactorDefaultThresholdRatio = 0.45;
 
 /// 上下文压缩变换器
 ///
@@ -43,6 +58,7 @@ class ContextCompactor extends MessageTransformer {
   final String modelName;
 
   /// 根据模型名称推断合理的默认上下文窗口
+  /// 截至2026.11.15，大部分的主流模型都来到了1M上下文（虽然我不编程了，但是还是会到此一游）
   static int _inferDefaultContextWindow(String modelName) {
     final nameLower = modelName.toLowerCase();
 
@@ -51,52 +67,45 @@ class ContextCompactor extends MessageTransformer {
       return 1000000;
     }
 
-    // Claude 系列：200K 上下文
+    // Claude 系列：1M 上下文
     if (nameLower.contains('claude')) {
-      return 200000;
-    }
-
-    // Gemini Pro 1.5/2.0：1M+ 上下文
-    if (nameLower.contains('gemini') &&
-        (nameLower.contains('1.5') ||
-            nameLower.contains('2.0') ||
-            nameLower.contains('pro'))) {
       return 1000000;
     }
 
-    // GPT-5 系列：128K 上下文（推测）
-    if (nameLower.contains('gpt-5')) {
-      return 128000;
+    // Gemini 系列：1M 上下文
+    if (nameLower.contains('gemini')) {
+      return 1000000;
     }
 
-    // GPT-4 系列：128K 上下文
-    if (nameLower.contains('gpt-4')) {
-      return 128000;
+    // GPT 系列：1M 上下文
+    if (nameLower.contains('gpt')) {
+      return 1000000;
     }
 
-    // 其他模型保守估计 128K
+    // 其他模型保守估计 1M
     return _defaultContextWindow;
   }
 
   /// 兜底默认上下文窗口，当 contextWindow 未知且无法从模型名推断时使用。
   static const int _defaultContextWindow = 128000;
 
-  /// 模型特定的压缩阈值比例配置
+  /// 模型 → 压缩阈值比例的覆盖表
   ///
   /// 注意：比例是基于"可用输入空间"（有效上下文 - 输出预留），不是总上下文窗口。
-  /// 数值整体从 0.60 下调到 0.45：压缩后还要放摘要 + 保真区 + 输出，
-  /// 贴着上限触发会压完立刻再超。
+  /// 现全表统一为 [kCompactorDefaultThresholdRatio]（0.45）；保留这张表而不是
+  /// 直接删掉，是为了将来个别模型确有需要时能就地覆盖，不必再动 [effectiveThreshold]
+  /// 的算法本身。
   static const Map<String, double> _modelThresholds = {
-    'claude-opus-4': 0.45,
-    'claude-sonnet-4': 0.45,
-    'claude-3-5-sonnet': 0.45,
-    'claude-3-opus': 0.45,
-    'gpt-5': 0.40, // 提前触发，预留更多空间
-    'gpt-4': 0.45,
-    'gpt-4-turbo': 0.45,
-    'deepseek': 0.45,
-    'gemini-1.5-pro': 0.45,
-    'gemini-2.0': 0.45,
+    'claude-opus-4': kCompactorDefaultThresholdRatio,
+    'claude-sonnet-4': kCompactorDefaultThresholdRatio,
+    'claude-3-5-sonnet': kCompactorDefaultThresholdRatio,
+    'claude-3-opus': kCompactorDefaultThresholdRatio,
+    'gpt-5': kCompactorDefaultThresholdRatio,
+    'gpt-4': kCompactorDefaultThresholdRatio,
+    'gpt-4-turbo': kCompactorDefaultThresholdRatio,
+    'deepseek': kCompactorDefaultThresholdRatio,
+    'gemini-1.5-pro': kCompactorDefaultThresholdRatio,
+    'gemini-2.0': kCompactorDefaultThresholdRatio,
   };
 
   /// 基于"有效上下文"计算动态阈值的默认比例。
@@ -105,10 +114,14 @@ class ContextCompactor extends MessageTransformer {
   ///
   /// 用 0.45 而不是原来的 0.60：压缩后要同时容纳【摘要 + 保真区(最多 37.5%)
   /// + 输出预留】，贴着上限触发会导致"压完立刻又超"。
-  static const double _defaultThresholdRatio = 0.45;
+  static const double _defaultThresholdRatio = kCompactorDefaultThresholdRatio;
 
   /// 模型卡没配 maxOutputTokens 时的输出预留（token）
-  static const int _defaultMaxOutputTokens = 12800;
+  ///
+  /// 直接复用 LLM 层的 [kDefaultMaxOutputTokens]（128K）：请求侧按 128K 申请
+  /// `max_tokens`，阈值侧却只预留 12.8K，"压缩后输入 + 输出"就会再次撞上游上限。
+  /// 实际生效值仍会被 [effectiveOutputReserve] 夹到有效上下文的一半以内。
+  static const int _defaultMaxOutputTokens = kDefaultMaxOutputTokens;
 
   /// 摘要请求自身的输入上限（token）。超过就分块滚动摘要，
   /// 避免"用更大的请求去解决请求太大"。
@@ -125,12 +138,12 @@ class ContextCompactor extends MessageTransformer {
   /// 计算公式：
   /// ```
   /// 有效上下文 = min(模型窗口, 接入实际上限)
-  /// 可用输入空间 = 有效上下文 - 输出预留
+  /// 可用输入空间 = 有效上下文 - 输出预留（预留封顶为有效上下文的一半）
   /// 触发阈值 = 可用输入空间 * ratio
   /// ```
   ///
   /// 为什么用"有效上下文"而不是模型窗口？
-  /// - 1M 上下文模型按 0.6 算要 59 万 token 才压缩，第三方中转早就 400 了；
+  /// - 1M 上下文模型按窗口比例算要三四十万 token 才压缩，第三方中转早就 400 了；
   /// - 真正限制请求大小的是接入方，不是模型理论值。
   ///
   /// 为什么要预留输出空间？
@@ -242,9 +255,9 @@ class ContextCompactor extends MessageTransformer {
   /// 摘要的目标最大 token 数
   final int summaryMaxTokens;
 
-  /// 模型卡配置的最大输出 token（0 = 未配置，回落默认 12800）。
+  /// 模型卡配置的最大输出 token（0 = 未配置，回落 [kDefaultMaxOutputTokens]）。
   ///
-  /// 必须跟模型卡走：用户把"最大输出"改成 256K 后，阈值仍按 12.8K 预留
+  /// 必须跟模型卡走：用户把"最大输出"改成 256K 后，阈值仍按固定预留算
   /// 会让触发点偏晚，最后直接撞上游的上下文/输出上限。
   final int maxOutputTokens;
 
@@ -339,7 +352,7 @@ class ContextCompactor extends MessageTransformer {
   /// 参数说明：
   /// - [tokenThreshold]: 手动指定的压缩触发阈值（0 表示自动计算）
   /// - [contextWindow]: 模型上下文窗口（模型卡的理论值）
-  /// - [maxOutputTokens]: 模型卡配置的最大输出 token（0 = 用默认 12800）
+  /// - [maxOutputTokens]: 模型卡配置的最大输出 token（0 = 用默认 128K）
   /// - [relayContextCap]: 接入方实际能接受的上限（0 = 不封顶，默认 128K）
   /// - [keepRecentTurns]: 保留最近 N 轮对话（默认 4 轮）
   /// - [summaryMaxTokens]: 总结的最大长度（默认 800 tokens）
@@ -360,7 +373,41 @@ class ContextCompactor extends MessageTransformer {
     this.autoCapacity,
     this.capacityKey,
     this.cacheAlignedSummary = true,
+    this.policyOverride,
+    this.hooks = CompactionHooks.none,
   });
+
+  /// 压缩策略参数（意图 → 派生 → 溯源）。
+  ///
+  /// 不传时按「改造前的取值」派生（等同 [FidelityLevel.balanced]），因此
+  /// 现有调用方的行为逐字不变。宿主想换档位就显式传一个
+  /// `CompactionPolicy.derive(fidelity: ..., cadence: ..., ...)`。
+  final CompactionPolicy? policyOverride;
+
+  /// 宿主可替换的扩展点（默认全空 = 改造前行为），见 compaction_hooks.dart。
+  final CompactionHooks hooks;
+
+  CompactionPolicy? _policyCache;
+
+  /// 事实账本：跨压缩累积，确定性抽取，不占叙述预算（见 summary_budget.dart）。
+  List<LedgerFact> _factLedger = const [];
+
+  /// 上一次渲染好的事实清单文本，重组消息时注入到摘要消息里。
+  String? _lastFactBlock;
+
+  /// 生效的策略参数。
+  CompactionPolicy get policy =>
+      policyOverride ??
+      (_policyCache ??= CompactionPolicy.derive(
+        contextWindow: contextWindow > 0 ? contextWindow : 128000,
+        outputReserve: outputReserve,
+        cacheAlignedSummary: cacheAlignedSummary,
+        keepRecentTurnsOverride: keepRecentTurns,
+        // 旧参数 summaryMaxTokens 过去是死配置，现在真正生效：映射为叙述层字符上限。
+        // 中文 1 token ≈ 1.5 字符。
+        narrativeCeilingOverride:
+            summaryMaxTokens > 0 ? (summaryMaxTokens * 1.5).round() : null,
+      ));
 
   @override
   String get name => 'ContextCompactor';
@@ -378,6 +425,19 @@ class ContextCompactor extends MessageTransformer {
     // 估算 token 超阈值才激活
     final threshold = effectiveThreshold;
     final tokens = _estimateTokens(messages);
+    // 宿主可否决本次压缩（例如成本紧张，或想改用别的压缩通道）
+    if (hooks.decide != null) {
+      final veto = hooks.decide!(CompactionContext(
+        messages: messages,
+        estimatedTokens: tokens,
+        threshold: threshold,
+        policy: policy,
+      ));
+      if (veto == false) {
+        AppLogger.instance.log('[Compactor] 宿主钩子否决了本次压缩');
+        return false;
+      }
+    }
     if (tokens > threshold && !_compactedThisRound) {
       // 计算实际使用的比例（用于日志）
       final ctx = effectiveContextWindow;
@@ -406,15 +466,25 @@ class ContextCompactor extends MessageTransformer {
 
     _compactedThisRound = true;
 
-    // ─── 分区 ───
-    // system (第一条) | 可压缩区 | 保真区 (最近 N 轮)
+    // ─── 分区（标签驱动，final.md §7）───
+    // system (第一条) | 中段（按标签分池） | 保真区 (最近 N 轮)
+    //
+    // 这里是从「位置驱动」改过来的关键一步。之前中段整块丢给摘要器，
+    // 于是用户当初提的需求会被摘要成「用户提了个要求」，细节全丢。
+    // 现在中段里带 `keep` 的（用户意图、系统约束、当前任务）**永不进摘要器**，
+    // 逐字保留；位置只决定保真区，标签决定谁进摘要器。
     final system = messages.first;
     final recentCount = _findRecentBoundary(messages);
-    final compressible = messages.sublist(1, messages.length - recentCount);
-    final recent = messages.sublist(messages.length - recentCount);
+    final recentStart = messages.length - recentCount;
+    final body = messages.sublist(1, recentStart);
+    final recent = messages.sublist(recentStart);
+
+    final split = _splitByPolicy(body);
+    final kept = split.kept;
+    final compressible = split.compressible;
 
     if (compressible.isEmpty) {
-      AppLogger.instance.log('[Compactor] 可压缩区为空，跳过');
+      AppLogger.instance.log('[Compactor] 可压缩区为空（中段全是 keep），跳过');
       return messages;
     }
 
@@ -450,21 +520,79 @@ class ContextCompactor extends MessageTransformer {
     // ─── 第一步：生成摘要（先摘要，后沉淀）───
     // 顺序很重要：摘要失败会走降级摘要，此时消息同样会被压缩掉，所以沉淀要在其后；
     // 反之先沉淀再摘要，若摘要失败则上下文其实仍在，记忆里却多一份 → 重复沉淀。
+    // ─── 事实账本：必须在摘要之前抽取 ───
+    // 顺序是关键：先抽取，再摘要。反过来的话事实会在进入摘要器之前就被
+    // 「总长不超过 N 字」挤掉——这正是 prune-before-summarize 那类实现的坑。
+    // ρ 的分母：压缩区**自身**抽到的事实。必须在这里取，
+    // 因为合并进 `_factLedger` 后就分不清哪些是本轮新抽的了。
+    final factsInCompressible = SummaryBudget.extractFacts(compressible);
+
+    // `aggregate` 的语义是「可以进摘要器，但结构化要点必须先落到账本」。
+    // 所以这部分的抽取**不受 factsEnabled 开关影响** —— 宿主关掉账本时，
+    // 普通叙述可以不记事实，但工具输出里的端点/编号丢了就再也算不出来。
+    if (split.aggregate.isNotEmpty) {
+      _factLedger = SummaryBudget.mergeFacts(
+        _factLedger,
+        SummaryBudget.extractFacts(split.aggregate, maxChars: policy.factBlockChars),
+        maxChars: policy.factBlockChars,
+      );
+    }
+
+    if (policy.factsEnabled) {
+      _factLedger = SummaryBudget.mergeFacts(
+        _factLedger,
+        SummaryBudget.extractFacts(compressible, maxChars: policy.factBlockChars),
+        maxChars: policy.factBlockChars,
+      );
+    }
+    _lastFactBlock = SummaryBudget.renderFactBlock(
+      _factLedger,
+      maxChars: policy.factBlockChars,
+    );
+
     final compressibleEnd = messages.length - recentCount;
     final summary = await _summarizeCacheAligned(messages, compressibleEnd);
 
-    // ─── 第二步：沉淀到长期记忆（此时已确定原始消息要被丢弃）───
-    await _sinkIfNeeded(compressible);
+    // ─── 第二步：被淘汰消息的去向 ───
+    // 宿主提供 onEvicted 时**替代**默认的长期记忆沉淀（例如改成落盘 / 外部存储）。
+    if (hooks.onEvicted != null) {
+      hooks.onEvicted!(
+        CompactionContext(
+          messages: messages,
+          estimatedTokens: _estimateTokens(messages),
+          threshold: effectiveThreshold,
+          policy: policy,
+          compressible: compressible,
+          recent: recent,
+          factBlock: _lastFactBlock,
+        ),
+        compressible,
+      );
+    } else {
+      await _sinkIfNeeded(compressible);
+    }
 
     // ─── 第三步：重组消息列表 ───
+    // 事实账本与叙述摘要拼在同一条 system 消息里（保持「[system, 摘要, ...保真区]」
+    // 的结构不变，宿主与既有测试都依赖这个形状）。
+    final factBlock = _lastFactBlock;
     final result = <Map<String, dynamic>>[
       system,
-      {'role': 'system', 'content': '[以下是之前对话的摘要，供你参考上下文]\n$summary'},
+      {
+        'role': 'system',
+        'content': '${factBlock != null ? '$factBlock\n\n' : ''}'
+            '[以下是之前对话的摘要，供你参考上下文]\n$summary',
+      },
+      // keep 区逐字放在摘要之后、保真区之前：
+      // 摘要覆盖了整段中段的语义，keep 是其中不能改写的原文片段。
+      ...kept,
       ...recent,
     ];
 
     // ─── 第四步：再次清理孤立消息（压缩可能破坏完整性）───
-    final cleaned = _cleanOrphanedToolMessages(result);
+    // 顺手剥掉内部键（policy 等）：`result` 会一路走到上游请求体，
+    // 严格网关遇到未知键会 400，所以这里必须清掉。
+    final cleaned = stripInternalKeys(_cleanOrphanedToolMessages(result));
 
     final newTokens = _estimateTokens(cleaned);
     final oldTokens = _estimateTokens(messages);
@@ -472,6 +600,20 @@ class ContextCompactor extends MessageTransformer {
       '[Compactor] 压缩完成: ${messages.length}条→${cleaned.length}条, '
       '估算 token: $oldTokens → $newTokens',
     );
+
+    // ─── 质量度量（ρ）───
+    // 只报压缩率是不够的：把历史换成「聊过一些事」也能到 99%。
+    // ρ = 压缩区抽出的事实里，压缩后仍然存活的比例。
+    final metrics = measureCompaction(
+      before: messages,
+      after: cleaned,
+      tokenOf: _estimateTokens,
+      ledgerBefore: factsInCompressible,
+      keptMessages: kept.length,
+      summarizedMessages: compressible.length,
+    );
+    _lastMetrics = metrics;
+    AppLogger.instance.log('[Compactor] $metrics');
 
     // ─── 第五步：验证压缩效果 ───
     // 如果压缩后仍然超过阈值，说明保真区太大，压缩无效
@@ -715,15 +857,17 @@ class ContextCompactor extends MessageTransformer {
   /// ## 压缩策略设计
   ///
   /// ### 触发时机
-  /// - 当估算 tokens 超过可用输入空间的 60% 时触发压缩
-  /// - 可用输入空间 = contextWindow - maxOutputTokens (预留输出空间)
-  /// - 例如：128K 上下文，预留 12.8K 输出 → 触发阈值 = 115.2K * 0.60 = 69.1K
+  /// - 当估算 tokens 超过可用输入空间的 45% 时触发压缩
+  /// - 可用输入空间 = 有效上下文 - 输出预留（输出预留封顶为有效上下文的一半）
+  /// - 例如：128K 窗口且模型卡未配输出 → 输出预留夹到 64K → 可用输入 64K
+  ///   → 触发阈值 = 64K * 0.45 = 28.8K
+  /// - 再例如：200K 窗口 + 模型卡配 16K 输出 → 可用输入 184K → 阈值 = 82.8K
   ///
   /// ### 保留策略（Token 预算驱动 + 轮数下限）
   ///
   /// **主标准：Token 预算**
-  /// - 目标预算：可用输入空间的 25% (例如 128K → 28.8K)
-  /// - 软上限：目标预算 * 1.5 = 37.5% (例如 128K → 43.2K)
+  /// - 目标预算：可用输入空间的 25% (例如可用 64K → 16K)
+  /// - 软上限：目标预算 * 1.5 = 37.5% (例如可用 64K → 24K)
   /// - 从后向前累积消息，直到达到软上限
   ///
   /// **辅助标准：轮数下限**
@@ -732,14 +876,14 @@ class ContextCompactor extends MessageTransformer {
   ///
   /// **取两者中更保守的（保留更多）**
   /// - 如果 token 预算只能保留 1 轮，但轮数下限要求 2 轮 → 保留 2 轮
-  /// - 如果 2 轮只有 10K tokens，但 token 预算允许 28K → 保留更多轮
+  /// - 如果 2 轮只有 10K tokens，但 token 预算允许 16K → 保留更多轮
   ///
   /// ### 为什么是 25% 预算？
   ///
   /// ```
-  /// 触发阈值: 60% 可用输入 (例如 69K)
-  /// 压缩到:   25% 可用输入 (例如 29K)
-  /// 释放空间: 40K tokens
+  /// 触发阈值: 45% 可用输入 (例如 28.8K)
+  /// 压缩到:   25% 可用输入 (例如 16K)
+  /// 释放空间: 12.8K tokens
   /// 效果:     足够多轮对话后才再次触发，避免频繁压缩
   /// ```
   ///
@@ -747,9 +891,9 @@ class ContextCompactor extends MessageTransformer {
   ///
   /// 避免切割超大单消息（如长工具结果）：
   /// ```
-  /// 预算 28K，最后一条消息 15K：
-  /// - 如果严格限制 28K → 不保留这条 → 可能丢失重要上下文
-  /// - 软上限 43K → 可以保留 → 压缩后 43K (33.5%)
+  /// 预算 16K，最后一条消息 15K：
+  /// - 如果严格限制 16K → 不保留这条 → 可能丢失重要上下文
+  /// - 软上限 24K → 可以保留 → 压缩后 24K (37.5%)
   /// ```
   ///
   /// ### 边界对齐
@@ -760,18 +904,126 @@ class ContextCompactor extends MessageTransformer {
   ///
   /// ### 压缩效果
   ///
-  /// - 压缩后占用：25-37.5% 可用输入空间 (约 20-30% 总上下文)
-  /// - 剩余空间：60-75K tokens (足够输出 + 多轮对话)
-  /// - 避免溢出：始终预留 maxOutputTokens (12.8K) 给 LLM 输出
+  /// - 压缩后占用：25-37.5% 可用输入空间
+  /// - 剩余空间：62.5-75% 可用输入 (足够输出 + 多轮对话)
+  /// - 避免溢出：始终预留输出空间（模型卡 maxOutputTokens，未配置时 128K）
   ///
   /// ### 对比其他方案
   ///
   /// - **按轮数保留（旧方案）**：固定保留 4 轮，但轮数长短不一，压缩效果不可预测
   /// - **Token 预算驱动（方案 A）**：压缩后空间可预测，释放足够缓冲
   /// - **Hermes 方案**：类似 token 预算，但配置更复杂（预算 20K，软上限 1.5x，轮数下限 3）
-  /// - **LangChain 方案**：保留最近 10% 上下文（约 12.8K），但依赖 AI 主动触发压缩
+  /// - **LangChain 方案**：保留最近 10% 上下文，但依赖 AI 主动触发压缩
   ///
   /// 我们的方案结合了 token 预算的可预测性和轮数下限的保底保护，同时预留输出空间避免溢出。
+  /// 上一次压缩的质量快照。宿主可用于展示，测试用于断言。
+  CompactionMetrics? get lastMetrics => _lastMetrics;
+  CompactionMetrics? _lastMetrics;
+
+  /// 把中段按**标签**分池。
+  ///
+  /// 三条不变量：
+  ///   ① `keep` 永不进摘要器（逐字保留）
+  ///   ② 工具对不劈开 —— 保住 `assistant.tool_calls` 就带上它的 `tool` 结果，
+  ///      反之亦然。否则 `_cleanOrphanedToolMessages` 会把落单的那侧删掉，
+  ///      等于「因为保留而丢失」，是最难查的一类退化。
+  ///   ③ 稳定器：kept 超过可用输入的 [kMaxKeptRatio] 时，**从最旧的开始**放弃，
+  ///      否则用户消息全 keep 的长对话会把压缩变成「什么都没压」。
+  _PolicySplit _splitByPolicy(List<Map<String, dynamic>> body) {
+    if (body.isEmpty) {
+      return const _PolicySplit(
+        kept: <Map<String, dynamic>>[],
+        compressible: <Map<String, dynamic>>[],
+      );
+    }
+
+    // ① 标签初选
+    final candidates = <int>{};
+    for (var i = 0; i < body.length; i++) {
+      if (policyOf(body[i]) == ContentPolicy.keep) candidates.add(i);
+    }
+
+    // ② 工具对闭包
+    candidates.addAll(_closeToolPairs(body, candidates));
+
+    // ③ 预算稳定器：从新到旧累加，超预算就放弃更旧的
+    final availableInput = max(1, effectiveContextWindow - effectiveOutputReserve);
+    final keptCap = (availableInput * kMaxKeptRatio).toInt();
+    final bounded = <int>{};
+    var keptTokens = 0;
+    final newestFirst = candidates.toList()..sort((a, b) => b.compareTo(a));
+    for (final i in newestFirst) {
+      final t = _estimateTokens([body[i]]);
+      if (keptTokens + t > keptCap && bounded.isNotEmpty) continue;
+      bounded.add(i);
+      keptTokens += t;
+    }
+
+    if (bounded.length != candidates.length) {
+      AppLogger.instance.log(
+        '[Compactor] keep 区超预算 ${keptCap}token ⇒ '
+        '${candidates.length - bounded.length} 条最旧的降级为摘要',
+      );
+    }
+
+    final kept = <Map<String, dynamic>>[];
+    final compressible = <Map<String, dynamic>>[];
+    final aggregate = <Map<String, dynamic>>[];
+    for (var i = 0; i < body.length; i++) {
+      if (bounded.contains(i)) {
+        kept.add(body[i]);
+        continue;
+      }
+      compressible.add(body[i]);
+      if (policyOf(body[i]) == ContentPolicy.aggregate) {
+        aggregate.add(body[i]);
+      }
+    }
+    return _PolicySplit(
+      kept: kept,
+      compressible: compressible,
+      aggregate: aggregate,
+    );
+  }
+
+  /// 补齐工具对：给 [keepIdx] 里每条消息补上它的对端下标。
+  Set<int> _closeToolPairs(
+    List<Map<String, dynamic>> body,
+    Set<int> keepIdx,
+  ) {
+    if (keepIdx.isEmpty) return const <int>{};
+
+    final toolById = <String, int>{};
+    final callerById = <String, int>{};
+    for (var i = 0; i < body.length; i++) {
+      final m = body[i];
+      if (m['role'] == 'tool') {
+        final id = m['tool_call_id'];
+        if (id is String && id.isNotEmpty) toolById[id] = i;
+      } else {
+        for (final id in toolCallIdsOf(m)) {
+          callerById[id] = i;
+        }
+      }
+    }
+
+    final extra = <int>{};
+    for (final i in keepIdx) {
+      final m = body[i];
+      if (m['role'] == 'tool') {
+        final id = m['tool_call_id'];
+        if (id is String && callerById.containsKey(id)) {
+          extra.add(callerById[id]!);
+        }
+      } else {
+        for (final id in toolCallIdsOf(m)) {
+          if (toolById.containsKey(id)) extra.add(toolById[id]!);
+        }
+      }
+    }
+    return extra;
+  }
+
   int _findRecentBoundary(List<Map<String, dynamic>> messages) {
     // ─── 第一步：计算 Token 预算 ───
     // 与 effectiveThreshold 用同一套口径：有效上下文 - 输出预留
@@ -1144,13 +1396,22 @@ class ContextCompactor extends MessageTransformer {
     }
 
     try {
-      // ─── 构造摘要指令（固定小节，避免随手丢关键约束）───
+      // ─── 事实账本已在 transform() 里、于摘要之前抽取完成（两条摘要路径共用）───
+      final factBlock = _lastFactBlock;
+      final narrativeBudget = policy.narrativeBudget(_factLedger.length);
+
+      // ─── 构造摘要指令（固定小节 + 事实层/叙述层分离）───
       final summaryInstruction = StringBuffer();
       if (_previousSummary != null && _previousSummary!.isNotEmpty) {
         summaryInstruction.write(
           '【已有摘要】\n$_previousSummary\n\n'
           '请把"本段新对话"合并进上面的摘要，输出更新后的完整摘要。\n\n',
         );
+      }
+      if (factBlock != null) {
+        summaryInstruction
+          ..writeln(factBlock)
+          ..writeln();
       }
       summaryInstruction.write(
         '把对话压成一份"交接摘要"，供后续继续工作时直接使用。'
@@ -1163,8 +1424,30 @@ class ContextCompactor extends MessageTransformer {
         '## 未完成与待办\n'
         '## 关键决策与失败原因\n'
         '（做了哪些取舍、什么试过但失败了，避免重复踩坑）\n\n'
-        '总长不超过 ${_previousSummary != null ? 800 : 600} 字，直接输出摘要正文。',
+        '硬规则：\n'
+        '1. 上面【事实清单】里的条目不要复述、不要改写、不要合并——它们已单独保留。\n'
+        '2. 叙述部分不超过 $narrativeBudget 字。\n'
+        '3. 超预算时优先压缩过程描述，永远不要为了省字数丢掉整条待办或决策理由。\n'
+        '直接输出摘要正文。',
       );
+
+      // 钩子上下文（摘要相关钩子共用同一份快照）
+      final promptCtx = CompactionContext(
+        messages: allMessages,
+        estimatedTokens: _estimateTokens(allMessages),
+        threshold: effectiveThreshold,
+        policy: policy,
+        compressible: compressible,
+        recent: const [],
+        factBlock: factBlock,
+        narrativeBudget: narrativeBudget,
+      );
+
+      // ─── 宿主可改写指令 ───
+      var instructionText = summaryInstruction.toString();
+      if (hooks.rewritePrompt != null) {
+        instructionText = hooks.rewritePrompt!(promptCtx, instructionText);
+      }
 
       // ─── 两种请求形态 ───
       // cacheAligned：复用整个前缀（有机会命中 provider 的 prompt cache）
@@ -1173,7 +1456,7 @@ class ContextCompactor extends MessageTransformer {
       if (cacheAlignedSummary) {
         summaryRequest = [
           ...allMessages.sublist(0, compressibleEnd), // 复用前缀，命中 cache
-          {'role': 'user', 'content': summaryInstruction.toString()},
+          {'role': 'user', 'content': instructionText},
         ];
       } else {
         summaryRequest = [
@@ -1181,10 +1464,27 @@ class ContextCompactor extends MessageTransformer {
           {
             'role': 'user',
             'content':
-                '${summaryInstruction.toString()}\n\n'
+                '$instructionText\n\n'
                 '【本段对话】\n${messagesToText(compressible)}',
           },
         ];
+      }
+
+      // ─── 宿主完全接管摘要调用 ───
+      if (hooks.summarize != null) {
+        var hookSummary = (await hooks.summarize!(promptCtx, instructionText)).trim();
+        if (hooks.rewriteSummary != null && hookSummary.isNotEmpty) {
+          hookSummary = hooks.rewriteSummary!(promptCtx, hookSummary);
+        }
+        if (hookSummary.isNotEmpty) {
+          _previousSummary = hookSummary;
+          _compressionFailures = 0;
+          _lastFailureTime = null;
+        }
+        AppLogger.instance.log(
+          '[Compactor] 摘要由宿主钩子产出: ${hookSummary.length} 字符',
+        );
+        return hookSummary.isEmpty ? buildFallbackSummary(compressible) : hookSummary;
       }
 
       AppLogger.instance.log('[Compactor] ⏱️  调用 LLM 生成摘要...');
@@ -1239,15 +1539,20 @@ class ContextCompactor extends MessageTransformer {
       AppLogger.instance.log('[Compactor] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
       print('[Compactor] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 
+      // 宿主可后处理摘要（脱敏 / 加结构化头 / 去水印）
+      final outSummary = (hooks.rewriteSummary != null && summary.isNotEmpty)
+          ? hooks.rewriteSummary!(promptCtx, summary)
+          : summary;
+
       // 保存总结供下次迭代使用
-      if (summary.isNotEmpty) {
-        _previousSummary = summary;
+      if (outSummary.isNotEmpty) {
+        _previousSummary = outSummary;
         // 成功则重置失败计数
         _compressionFailures = 0;
         _lastFailureTime = null;
       }
 
-      return summary.isEmpty ? buildFallbackSummary(compressible) : summary;
+      return outSummary.isEmpty ? buildFallbackSummary(compressible) : outSummary;
     } catch (e) {
       // 记录失败
       _compressionFailures++;
@@ -1571,4 +1876,23 @@ class ContextCompactor extends MessageTransformer {
     // 供下次压缩时计算间隔
     _lastCompressionRound = currentRound;
   }
+}
+
+/// 中段按标签分池的结果。
+class _PolicySplit {
+  const _PolicySplit({
+    required this.kept,
+    required this.compressible,
+    this.aggregate = const <Map<String, dynamic>>[],
+  });
+
+  /// 逐字保留（`keep`）的消息，按原顺序。
+  final List<Map<String, dynamic>> kept;
+
+  /// 送进摘要器的消息，按原顺序。
+  final List<Map<String, dynamic>> compressible;
+
+  /// `compressible` 里标了 `aggregate` 的那部分（工具输出/日志/表格）。
+  /// 摘要之外还必须抽结构化要点，否则「必须保留要点」这个标签就是空话。
+  final List<Map<String, dynamic>> aggregate;
 }

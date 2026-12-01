@@ -563,6 +563,8 @@ class OnlineServer {
       userInput: userInput,
       skillPool: skillPool,
       context: recentContext,
+      // 与桌面会话保持一致：技能正文很贵，只注入本轮最相关的几个
+      maxSkills: SkillInjector.autoInjectLimit,
     );
   }
 

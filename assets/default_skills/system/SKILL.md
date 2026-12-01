@@ -1,3 +1,8 @@
+---
+name: system
+description: 探测本机开发环境：node/python/java/flutter/adb 等工具链、SDK 路径、环境变量、已连接的 Android 设备。当需要确认某个工具装没装、什么版本、环境是否就绪时使用。
+---
+
 # System — 开发环境探测技能
 
 > 框架会在会话开始时自动探测系统环境并注入上下文。
