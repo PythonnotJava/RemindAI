@@ -1,0 +1,5 @@
+# pnpm 11 不再读取 package.json 里的 "pnpm" 字段，
+# 需要跑构建脚本的依赖要在这里放行（esbuild 的 postinstall 负责校验/落二进制，
+# vite 构建依赖它；不放行时 pnpm 会以 ERR_PNPM_IGNORED_BUILDS 让后续所有脚本失败）。
+allowBuilds:
+  esbuild: true

@@ -1,0 +1,79 @@
+# ───────────────────────────── 依赖与构建产物 ─────────────────────────────
+# 都能从源码重建，不进版本库
+node_modules/
+dist/
+release/
+src-tauri/target/
+src-tauri/gen/
+
+# ───────────────────────────── 测试与开发脚本（这些要进库） ─────────────────────────────
+# 它们是代码，不是产物 —— 别加进来忽略：
+#   src/**/*.test.ts(x)   vitest 单测（含真机/真桌面用例，默认跳过）
+#   scripts/              MCP stub、test_env.py、verify-launch.py、demo_progressive 夹具
+#   dev-tools/            dev 期的审计 / 抓图 / 探针脚本
+# 只忽略它们的运行缓存，见下面的 __pycache__ / *.pyc / coverage/
+
+# ───────────────────────────── 本地临时文件 ─────────────────────────────
+# 截图/录屏/导出等本地产物
+snapshot_temp/
+# scripts/verify-launch.py 抓的启动验证截图（每次跑都会重写）
+verify-*.png
+*.errbak
+*.local
+*.tmp
+*.bak
+*.orig
+*.rej
+.pnpm-store/
+pnpm-debug.log*
+npm-debug.log*
+*.log
+
+# 升级/备份时留下的本地数据库快照（数据本体在 %APPDATA%\com.remindai.v2\）
+*.db-wal
+*.db-shm
+*.sqlite-journal
+
+# ───────────────────────────── 编辑器与系统噪音 ─────────────────────────────
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ───────────────────────────── 构建缓存 ─────────────────────────────
+*.tsbuildinfo
+.eslintcache
+.cache/
+coverage/
+
+# ───────────────────────────── Python 脚本的缓存 ─────────────────────────────
+# package_portable.py / scripts/ 都是 Python；跑一次就会生成这些
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ───────────────────────────── 环境变量与签名密钥 ─────────────────────────────
+# 密钥不进仓库；示例文件要留（! 例外要在 .env.* 之后）
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+
+# ───────────────────────────── 工作区运行时目录 ─────────────────────────────
+# 拿本仓库当工作区时，后台任务日志落在 <工作区>/.toolshell/jobs
+# 只忽略根目录的 .toolshell（演示夹具在 scripts/demo_progressive/workspace/.toolshell，得留）
+/.toolshell/
+.toolshell/jobs/
+
+# ───────────────────────────── Tauri 本地链接与生成物 ─────────────────────────────
+# src-tauri/resources 是指向 ../resources 的目录联接（junction），
+# 打包与 cargo 按 src-tauri 下的相对路径找资源。换机器要重建：
+#   cmd /c mklink /J src-tauri\resources resources
+src-tauri/resources
+src-tauri/snapshots/
+# （.qdrant-initialized 由上面的同名规则覆盖，不限层级）
+.qdrant-initialized

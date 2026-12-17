@@ -1,0 +1,145 @@
+RemindAI V2.0 — 开发环境与依赖清单
+============================================================
+生成时间：2026-12-16 20:15
+数据来源：本机实测（node -v / pnpm -v / cargo -V / rustc -V / tauri --version /
+          python --version / git --version / pnpm list --depth 0 /
+          src-tauri/Cargo.lock / Windows 注册表 WebView2 版本）
+
+============================================================
+一、必须的开发环境
+============================================================
+  Node.js          v20.14.0             （package.json 没写 engines 约束，v18+ 都行）
+  pnpm             11.8.0               （pnpm-workspace.yaml 用了 allowBuilds，需 pnpm 11+）
+  npm              10.7.0               （随 Node 附带，不直接用）
+  Rust (rustc)     1.96.0 (ac68faa20 2026-05-25)
+  Cargo            1.96.0 (30a34c682 2026-05-25)
+  rust-version     1.77                 （src-tauri/Cargo.toml 声明的最低 Rust 版本）
+  Tauri CLI        2.13.0               （npm 包 @tauri-apps/cli）
+  Python           3.12.9               （只给 scripts/*.py、package_portable.py 用；运行时不需要）
+  Git              2.45.1.windows.1
+
+  操作系统          Windows 10 家庭中文版 10.0.19045（x64）
+  WebView2 Runtime  159.0.4402.55        （Tauri 在 Windows 上的渲染内核，装机必备）
+
+  版本锁定文件      pnpm-lock.yaml（前端）、src-tauri/Cargo.lock（Rust）
+
+============================================================
+二、前端依赖（package.json 声明 → 实际装的版本）
+============================================================
+  package.json 里写的是 ^ 范围，下面是锁定后实际安装的版本（pnpm list --depth 0）。
+
+  运行时（dependencies）
+    react                  18.3.1
+    react-dom              18.3.1
+    zustand                5.1.0        状态管理
+    react-markdown         9.1.0        Markdown 渲染
+    remark-gfm             4.0.1        GFM 表格/任务列表
+    remark-math            6.0.0        LaTeX 数学
+    rehype-katex           7.0.1
+    katex                  0.19.1
+    shiki                  1.29.2       代码块高亮
+    lucide-react           0.468.0      图标
+    html-to-image          1.11.13      长截图导出
+    pixi.js                6.5.10       桌宠 / Live2D 渲染
+    @pixi/unsafe-eval      6.5.10
+    pixi-live2d-display    0.4.0
+    live2dcubismcore       1.0.2
+    @tauri-apps/api        2.13.0
+    @tauri-apps/plugin-dialog   2.9.0
+    @tauri-apps/plugin-fs       2.8.0
+    @tauri-apps/plugin-opener   2.7.3
+    @tauri-apps/plugin-shell    2.6.0
+
+  开发（devDependencies）
+    typescript             5.9.3
+    vite                   6.4.6
+    vitest                 2.1.8
+    @vitejs/plugin-react   4.7.0
+    @tauri-apps/cli        2.13.0
+    @types/node            22.20.7
+    @types/react           18.3.32
+    @types/react-dom       18.3.7
+
+  共 28 个包（pnpm list --depth 0 计数）。
+
+============================================================
+三、Rust 依赖（Cargo.toml 直接依赖 → Cargo.lock 解析版本）
+============================================================
+    tauri                            2.13.0   （features: tray-icon / image-png / protocol-asset）
+    tauri-build                      2.8.0    （build-dependencies）
+    tauri-plugin-dialog              2.9.0
+    tauri-plugin-fs                  2.8.0
+    tauri-plugin-shell               2.6.0
+    tauri-plugin-opener              2.7.3
+    tauri-plugin-single-instance     2.5.5
+    serde                            1.0.229
+    serde_json                       1.0.154
+    thiserror                        2.0.21
+    zip                              2.6.1    （deflate；技能 ZIP 导入）
+    rusqlite                         0.32.1   （bundled：SQLite 编进二进制，用户机不用装）
+    tiny_http                        0.12.0   （对外 API 的 HTTP 服务）
+    if-addrs                         0.13.4   （枚举本机网卡）
+    bytemuck                         1.25.2   （向量计算的浮点视图）
+    ureq                             2.12.1   （阻塞 HTTP 客户端）
+    calamine                         0.39.0   （Excel 读）
+    rust_xlsxwriter                  0.105.0  （Excel 写）
+    xcap                             0.4.1    （区域截图抓屏）
+    image                            0.25.10  （PNG 编码）
+    base64                           0.22.1
+    pdf-extract                      0.7.12   （PDF 文本纯 Rust 兜底）
+    tungstenite                      0.30.0   （在线访问 WebSocket）
+
+  Cargo.lock 共 585 个包（含传递依赖）。
+  注意：lock 里部分 crate 有多份版本（image 0.24.9 + 0.25.10、base64 0.21.7/0.22.1/0.23.1、
+  thiserror 1.0.69 + 2.0.21、zip 2.6.1 + 9.9.0）—— 上表是「直接依赖」那一份，其余是传递进来的。
+
+============================================================
+四、随包分发的二进制（resources/bin，随仓库跟踪）
+============================================================
+    rg        ripgrep 16.0.0 (rev 669cb4c755)     3.9 MB   fs_search 用它
+    qdrant    qdrant 1.20.3                       86.4 MB   向量库（记忆/知识库，可选启动）
+    rtk       rtk 1.3.0                           17.8 MB   shell 输出压缩
+
+============================================================
+五、可选：手机（Android）自测工具链
+============================================================
+没装不影响主程序，只影响 adb_* 那套手机工具。
+
+    adb           1.0.41（Android Debug Bridge）   D:\SDK\AndroidSDK\platform-tools\adb.exe（在 PATH）
+    java          OpenJDK 18.0.2                    JAVA_HOME=D:\SDK\Java18
+    kotlinc       2.2.20 (JRE 18.0.2)               D:\SDK\kotlinc\bin\kotlinc.bat
+    ANDROID_HOME  D:\SDK\AndroidSDK
+                  platforms: android-29 / 30 / 31 / 33 / 34 / 35 / 36 / 37.0
+                  build-tools: 30.0.2 / 30.0.3 / 33.0.1 / 34.0.0 / 35.0.0 / 35.0.1 / 36.0.0 / 36.0.0-rc1 / 36.0.0-rc5 / 37.0.0
+    gradle        未装全局版（Android 项目用自带的 gradlew）
+    其他可选工具：见「设置 → 工具链检测」或 env_probe（git / node / python / ffmpeg / pandoc /
+                  typst / xelatex / magick / curl / wget / cargo / flutter / bun / deno / conda / uv / pip 等 24 项）
+
+============================================================
+六、常用命令（package.json scripts）
+============================================================
+    pnpm dev            vite 开发服务器（http://localhost:1420）
+    pnpm build          tsc --noEmit && vite build → dist/（会被 cargo 内嵌进 exe）
+    pnpm typecheck      tsc --noEmit
+    pnpm test           vitest run（当前基线：504 passed / 15 skipped，56 文件通过 + 3 跳过）
+    pnpm test:rust      cargo test --manifest-path src-tauri/Cargo.toml（--lib：216 passed / 3 ignored）
+    pnpm test:live      打真接口的 9 个测试（默认跳过，需要凭据）
+    pnpm verify:launch  python scripts/verify-launch.py --build（抓窗口截图，判断界面真渲染了）
+    pnpm check          typecheck + test + test:rust
+    pnpm app:build      pnpm build + cargo build --release
+
+  发布（便携版）：cargo build --release → 复制 src-tauri\target\release\remindai-v2.exe 到 release\RemindAI.exe
+  或跑 python package_portable.py（连 resources 一起打成 zip）
+
+============================================================
+七、容易踩的坑
+============================================================
+  · dist 是**编译期**内嵌进 exe 的：改了前端必须先 pnpm build 再 cargo build，
+    否则 exe 里还是旧界面。
+  · src-tauri/resources 是指向 ../resources 的目录联接（junction），换机器要重建：
+      cmd /c mklink /J src-tauri\resources resources
+  · pnpm 11 不再读 package.json 的 pnpm 字段：esbuild 的 postinstall 放行写在
+    pnpm-workspace.yaml（allowBuilds: esbuild）。
+  · Rust 最低 1.77（Cargo.toml 的 rust-version）；本机 1.96.0。
+  · 单测里有「真机/真桌面」用例（抓窗口、键鼠注入、Android adb）——没设备时它们跳过或忽略，
+    不要以为是回归失败。

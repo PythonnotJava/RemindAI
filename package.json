@@ -1,0 +1,53 @@
+{
+  "name": "remindai-v2",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "check": "pnpm typecheck && pnpm test && pnpm test:rust",
+    "tauri": "tauri",
+    "app:dev": "tauri dev",
+    "app:build": "pnpm build && cargo build --release --manifest-path src-tauri/Cargo.toml",
+    "test:live": "vitest run src/llm/live.test.ts src/agent/live_agent.test.ts",
+    "verify:launch": "python scripts/verify-launch.py --build",
+    "check:all": "pnpm typecheck && pnpm test && pnpm test:rust && pnpm verify:launch"
+  },
+  "dependencies": {
+    "@pixi/unsafe-eval": "6.5.10",
+    "@tauri-apps/api": "^2.1.1",
+    "@tauri-apps/plugin-dialog": "^2.0.1",
+    "@tauri-apps/plugin-fs": "^2.0.3",
+    "@tauri-apps/plugin-opener": "^2.2.2",
+    "@tauri-apps/plugin-shell": "^2.0.1",
+    "html-to-image": "^1.11.13",
+    "katex": "^0.19.1",
+    "live2dcubismcore": "1.0.2",
+    "lucide-react": "^0.468.0",
+    "pixi-live2d-display": "0.4.0",
+    "pixi.js": "6.5.10",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "^9.0.1",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.0",
+    "remark-math": "^6.0.0",
+    "shiki": "^1.24.2",
+    "zustand": "^5.0.2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.1.0",
+    "@types/node": "^22.20.7",
+    "@types/react": "^18.3.17",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5",
+    "vitest": "2.1.8"
+  }
+}

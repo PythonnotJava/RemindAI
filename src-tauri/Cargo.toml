@@ -1,0 +1,83 @@
+[package]
+name = "remindai-v2"
+version = "2.0.0"
+description = "RemindAI V2 - desktop AI agent"
+authors = ["PythonnotJava"]
+edition = "2021"
+rust-version = "1.77"
+
+# 默认启用 custom-protocol：让前端资源在编译期内嵌进二进制。
+#
+# 为什么必须默认开：Tauri 用 is_dev() = !cfg!(feature="custom-protocol") 判断模式。
+# 不开这个 feature，二进制会去连 tauri.conf.json 里的 devUrl（Vite 服务），
+# 而直接 cargo build 时那个服务并没有起 —— 窗口里就是「无法访问此页面」。
+#
+# 代价：改前端后必须先 pnpm build 再 cargo build，否则内嵌的是旧的 dist。
+# 想用 Vite 热更新调试时：cargo run --no-default-features。
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lib]
+name = "remindai_v2_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-shell = "2"
+tauri-plugin-opener = "2"
+# 单实例：第二次启动时唤起已有窗口而不是再开一个
+# 必须第一个注册，见 lib.rs 注释
+tauri-plugin-single-instance = "2"
+# 技能 ZIP 导入
+zip = { version = "2", default-features = false, features = ["deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# SQLite：会话、消息、记忆、知识库、MCP、日志的统一存储。
+# bundled 表示把 SQLite 源码一起编译进来，用户机器上不需要预装。
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# 轻量 HTTP 服务：对外 API 只需要 3 个端点，不需要引入 axum 这样的重框架
+tiny_http = "0.12"
+
+# 枚举本机网卡：服务页要告诉用户「局域网里该用哪个地址」
+if-addrs = "0.13"
+
+# 向量检索需要浮点运算，直接在 Rust 侧算余弦相似度，避免依赖 Qdrant
+bytemuck = { version = "1", features = ["derive"] }
+
+# 阻塞式 HTTP 客户端：对外 API 服务需要把请求转发给上游模型。
+# 用 ureq 而不是 reqwest，是因为这里不需要异步，编译体积也小得多。
+ureq = { version = "2", features = ["json"] }
+
+# Excel 读写：纯 Rust 实现，不依赖用户装 Python/openpyxl。
+# V1 用 Python 子进程，V2 换成原生 crate —— 省掉一整套 Python 引导逻辑。
+calamine = "0.39"
+rust_xlsxwriter = "0.105"
+
+# 区域截图需要抓屏。screenshots 已被 xcap 取代，用 xcap。
+xcap = "0.4"
+# PNG 编码：抓屏后要转成 base64 传给前端画选区
+image = { version = "0.25", default-features = false, features = ["png"] }
+base64 = "0.22"
+
+# PDF 文本抽取的纯 Rust 兜底：没装 pdftotext 时用它，
+# 保证知识库导入 PDF 开箱可用，而不是报"请先安装 Poppler"。
+pdf-extract = "0.7"
+
+# 在线访问用 WebSocket
+tungstenite = "0.30"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
