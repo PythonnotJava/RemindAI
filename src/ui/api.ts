@@ -58,6 +58,8 @@ export const api = {
   listUserSkills: () => call<SkillLink[]>('list_user_skills'),
   readUserSkillBody: (name: string) =>
     call<string>('read_user_skill_body', { name }),
+  /** 删除用户导入的全局技能（数据目录 skills/<name> 整个删掉） */
+  removeUserSkill: (name: string) => call<boolean>('remove_user_skill', { name }),
   importSkillZipGlobal: (dataRoot: string, zipPath: string) =>
     call<string[]>('skill_import_zip_global', { dataRoot, zipPath }),
   importSkillZipB64: (dataRoot: string, fileName: string, data: string) =>

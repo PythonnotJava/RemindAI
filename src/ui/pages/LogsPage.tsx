@@ -14,6 +14,7 @@ import { listen } from '@tauri-apps/api/event';
 import { RefreshCw, Trash2, ScrollText, Radio } from 'lucide-react';
 
 import { useT } from '@/ui/i18n';
+import { fmtLocal, localDay } from '@/ui/logTime';
 
 import { t as i18nT } from '@/core/i18n';
 interface Env<T> {
@@ -101,7 +102,7 @@ export function LogsPage() {
       const f = filterRef.current;
       if (f.level !== 'all' && p.level !== f.level) return;
       if (f.keyword && !p.message.toLowerCase().includes(f.keyword.toLowerCase())) return;
-      if (f.day !== 'all' && !p.created_at.startsWith(f.day)) return;
+      if (f.day !== 'all' && localDay(p.created_at) !== f.day) return;
 
       setRows((prev) => {
         const next: LogRow = {
@@ -117,7 +118,7 @@ export function LogsPage() {
 
       // 日期统计跟着涨，避免切到「全部」时数字对不上
       setDays((prev) => {
-        const d = p.created_at.slice(0, 10);
+        const d = localDay(p.created_at);
         const hit = prev.find((x) => x.day === d);
         if (!hit) return [{ day: d, count: 1 }, ...prev];
         return prev.map((x) => (x.day === d ? { ...x, count: x.count + 1 } : x));
@@ -242,7 +243,7 @@ export function LogsPage() {
             <div className="grow">
               <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{r.message}</div>
               <div style={{ color: 'var(--text-faint)', marginTop: 2 }}>
-                {r.created_at}
+                {fmtLocal(r.created_at)}
                 {r.scope ? ` · ${r.scope}` : ''}
               </div>
             </div>

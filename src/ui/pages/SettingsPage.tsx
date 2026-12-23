@@ -247,6 +247,19 @@ export function SettingsPage() {
               />
             </div>
           </div>
+          <div className="field">
+            <div>
+              <div className="label">{t('settings.unattended')}</div>
+              <div className="desc">{t('settings.unattendedHint')}</div>
+            </div>
+            <div className="control">
+              <input
+                type="checkbox"
+                checked={settings.unattendedMode !== false}
+                onChange={(e) => void update({ unattendedMode: e.target.checked })}
+              />
+            </div>
+          </div>
         </section>
 
         {/* 手机（Android）：存一次解锁 PIN，adb_unlock 就能自己唤醒+解锁 */}

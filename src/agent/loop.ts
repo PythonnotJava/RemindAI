@@ -12,6 +12,7 @@
 
 import type { AgentEvent, LoopBudget, LoopState, StopReason } from '@/core/types';
 import type { WireMessage, WireTool, WireToolCall } from '@/llm/types';
+import { logError } from '@/core/log';
 import { estimateMessagesTokens, type CompactResult } from './context';
 import {
   classifyToolResult,
@@ -216,6 +217,14 @@ const MAX_STALL_RETRIES = 3;
  */
 const COMPACT_TRIGGER_RATIO = 0.5;
 const COMPACT_TARGET_RATIO = 0.3;
+/**
+ * 压缩失败后的冷却：失败后跳过接下来 2 个 turn 的压缩尝试（第 3 个 turn 再试）。
+ *
+ * 触发线是 50%，压不下就每轮都超线 —— 以前失败一次，下一轮立刻又发一条
+ * ~50 万 token 的摘要请求（2026-12-21 20:38 / 20:39 就连续两轮各撞一次，第三次才成功）。
+ * 空回复有随机性，隔两轮再试足够；别每轮都打一条大请求。
+ */
+const COMPACT_FAIL_COOLDOWN_TURNS = 2;
 
 /**
  * 账本快照（「当前占着哪些重型内容」）消息的抬头。
@@ -246,11 +255,12 @@ function stallNudge(errors: string[], attempt: number): string {
 
 /** 重试用完仍无进展时，给 UI 的错误文案（会被 classifyLlmError 归到 stalled） */
 function stallErrorText(errors: string[]): string {
-  const last = errors[errors.length - 1] ?? '未知错误';
-  return (
-    `没有进展：连续几轮工具都失败或没有产出，已自动重试 ${MAX_STALL_RETRIES} 次仍未成功。` +
-    `最后一次失败：${last}`
-  );
+  const last = errors[errors.length - 1];
+  const head = `没有进展：连续几轮工具都失败或没有产出，已自动重试 ${MAX_STALL_RETRIES} 次仍未成功。`;
+  // 没有工具失败记录时别瞎写「最后一次失败」——
+  // 这种多半是模型回了空内容 / 没调工具（比如 max_tokens 被压得太小）。
+  if (!last) return `${head}最近几轮没有工具失败——多半是模型回了空内容或没调工具。`;
+  return `${head}最后一次失败：${last}`;
 }
 
 /** 把一条工具结果压成一行人话（重试提示 / 错误条里用） */
@@ -357,6 +367,8 @@ export async function* runAgent(
   let lastSignature = '';
 
   let round = 0;
+  /** 压缩冷却到哪个 turn 为止（state.turn 超过它才再尝试压缩） */
+  let compactBlockedUntilTurn = 0;
   /** 上一次追加进历史的账本快照文本 —— 一样就不再追加（避免历史里堆满重复快照） */
   let ledgerSnapshot = '';
 
@@ -507,7 +519,11 @@ export async function* runAgent(
       // 不命中就是天价。压到 0.5 触发、压到 0.3。
       const estimated = estimateMessagesTokens(messages);
       const window = config.contextWindow ?? 128_000;
-      if (config.compact && estimated > window * COMPACT_TRIGGER_RATIO) {
+      if (
+        config.compact &&
+        estimated > window * COMPACT_TRIGGER_RATIO &&
+        state.turn > compactBlockedUntilTurn
+      ) {
         try {
           const target = Math.floor(window * COMPACT_TARGET_RATIO);
           const res = await config.compact(messages, target);
@@ -523,8 +539,17 @@ export async function* runAgent(
               after: res.after,
             };
           }
-        } catch {
-          // 压缩失败不阻断主流程，继续尝试发送
+        } catch (e) {
+          // 压缩失败不阻断主流程，但必须留痕 —— 之前这里是空 catch，
+          // 「上下文涨到 81% 还不压」查了半天才发现是摘要一直失败被吞了。
+          // 同时进冷却：别下一个 turn 又立刻重发一条大摘要请求。
+          compactBlockedUntilTurn = state.turn + COMPACT_FAIL_COOLDOWN_TURNS;
+          logError(
+            'agent',
+            `上下文压缩失败（估算 ${estimated} tok，窗口 ${window}）：${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          );
         }
       }
 
@@ -932,6 +957,9 @@ export async function* runAgent(
       if (progressed) {
         state.noProgressStreak = 0;
         stallRetries = 0;
+        // 有进展就把旧的失败记录清掉 —— 不然 10 分钟前的一条 ParserError
+        // 会被当成「最后一次失败」写进后面的 stall 报错，把人往错的方向带。
+        lastFailures = [];
       } else {
         state.noProgressStreak++;
         if (state.noProgressStreak >= budget.noProgressLimit) {

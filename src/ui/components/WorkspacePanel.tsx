@@ -5,7 +5,7 @@
 //   2. 从独立的「历史标签页」变成「工作区 → 会话」两级树
 //   3. 提供删除与重命名，删除有二次确认防误删
 
-import { useEffect, useState, useRef } from 'react';
+import { Fragment, useEffect, useState, useRef } from 'react';
 import { autoExpandFor, expand, isOpen, toggle as toggleFold } from '../workspaceFold';
 import { useApp, selectWorkspaceSessions } from '@/state/store';
 import { api } from '@/ui/api';
@@ -28,7 +28,9 @@ import {
   FolderOpen,
   MessageSquare,
   Loader2,
+  GitBranch,
 } from 'lucide-react';
+import type { Session } from '@/core/types';
 
 /** 路径比较：Windows 下大小写不敏感，忽略 \\?\ 前缀与尾部斜杠 */
 function samePath(a: string, b: string): boolean {
@@ -163,6 +165,75 @@ export function WorkspacePanel() {
     } catch (e) {
       toast('error', t('ws.readDirFailed', { err: e instanceof Error ? e.message : String(e) }));
     }
+  };
+
+  /**
+   * 侧栏里的一条会话 / 分支行。
+   * 分支：缩进在父会话下面 + GitBranch 图标 + 没有改名也没有删除（store 里也禁删）。
+   */
+  const renderSessionRow = (s: Session, wsId: string) => {
+    const busy = runs[s.id]?.running ?? false;
+    const isBranch = Boolean(s.parentId);
+    return (
+      <div
+        key={s.id}
+        className={`session-row ${s.id === activeSession ? 'active' : ''}${busy ? ' busy' : ''}${
+          isBranch ? ' branch' : ''
+        }`}
+        onClick={() => {
+          void selectWorkspace(wsId).then(() => selectSession(s.id));
+        }}
+      >
+        <span
+          className={`session-dot${s.id === activeSession ? ' active' : ''}${busy ? ' busy' : ''}`}
+          aria-hidden
+          title={busy ? t('ws.sessionBusy') : isBranch ? t('ws.branchLocked') : undefined}
+        >
+          {busy ? (
+            <Loader2 size={12} className="spin" />
+          ) : isBranch ? (
+            <GitBranch size={12} />
+          ) : (
+            <MessageSquare size={12} />
+          )}
+        </span>
+        {editingSession === s.id && !isBranch ? (
+          <input
+            autoFocus
+            value={draft}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void commitRenameSession(s.id);
+              if (e.key === 'Escape') setEditingSession(null);
+            }}
+            style={{ height: 22, padding: '0 6px' }}
+          />
+        ) : (
+          <span className={`title${isBranch ? ' branch-title' : ''}`} title={isBranch ? t('ws.branchLocked') : undefined}>
+            {s.title}
+          </span>
+        )}
+        {!isBranch && (
+          <span className="row-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              className="icon-btn"
+              title={t('ws.rename')}
+              onClick={() => startRenameSession(s.id, s.title)}
+            >
+              <Pencil size={12} />
+            </button>
+            <button
+              className="icon-btn"
+              title={t('common.delete')}
+              onClick={() => setConfirm({ kind: 'session', id: s.id, label: s.title })}
+            >
+              <Trash2 size={12} />
+            </button>
+          </span>
+        )}
+      </div>
+    );
   };
 
   // 收起：只留一条窄栏，点一下或 Ctrl+B 回来
@@ -329,68 +400,20 @@ export function WorkspacePanel() {
                         {t('ws.noSessions')}
                       </div>
                     )}
-                    {wsSessions.map((s) => {
-                      // 这个会话正在跑（可能已经在后台，用户切走了）
-                      const busy = runs[s.id]?.running ?? false;
-                      return (
-                      <div
-                        key={s.id}
-                        className={`session-row ${s.id === activeSession ? 'active' : ''}${
-                          busy ? ' busy' : ''
-                        }`}
-                        onClick={() => {
-                          void selectWorkspace(ws.id).then(() => selectSession(s.id));
-                        }}
-                      >
-                        <span
-                          className={`session-dot${s.id === activeSession ? ' active' : ''}${
-                            busy ? ' busy' : ''
-                          }`}
-                          aria-hidden
-                          title={busy ? t('ws.sessionBusy') : undefined}
-                        >
-                          {busy ? (
-                            <Loader2 size={12} className="spin" />
-                          ) : (
-                            <MessageSquare size={12} />
-                          )}
-                        </span>
-                        {editingSession === s.id ? (
-                          <input
-                            autoFocus
-                            value={draft}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => setDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') void commitRenameSession(s.id);
-                              if (e.key === 'Escape') setEditingSession(null);
-                            }}
-                            style={{ height: 22, padding: '0 6px' }}
-                          />
-                        ) : (
-                          <span className="title">{s.title}</span>
-                        )}
-                        <span className="row-actions" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            className="icon-btn"
-                            title={t('ws.rename')}
-                            onClick={() => startRenameSession(s.id, s.title)}
-                          >
-                            <Pencil size={12} />
-                          </button>
-                          <button
-                            className="icon-btn"
-                            title={t('common.delete')}
-                            onClick={() =>
-                              setConfirm({ kind: 'session', id: s.id, label: s.title })
-                            }
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </span>
-                      </div>
-                      );
-                    })}
+                    {wsSessions
+                      .filter((s) => !s.parentId)
+                      .map((s) => {
+                        // 分支挂在原对话下面，成一棵子树（按分支序号升序）
+                        const branches = wsSessions
+                          .filter((b) => b.parentId === s.id)
+                          .sort((a, b) => (a.branchIndex ?? 0) - (b.branchIndex ?? 0));
+                        return (
+                          <Fragment key={s.id}>
+                            {renderSessionRow(s, ws.id)}
+                            {branches.map((b) => renderSessionRow(b, ws.id))}
+                          </Fragment>
+                        );
+                      })}
                   </div>
                 )}
               </div>
@@ -409,7 +432,15 @@ export function WorkspacePanel() {
                   {t('ws.confirmRemoveBody', { name: confirm.label })}
                 </>
               ) : (
-                <>{t('ws.confirmDeleteSessionBody', { name: confirm.label })}</>
+                <>
+                  {(() => {
+                    // 删除父对话会把其下的分支一起带走 —— 明确告诉用户会删几个分支
+                    const n = sessions.filter((x) => x.parentId === confirm.id).length;
+                    return n > 0
+                      ? t('ws.confirmDeleteSessionBodyBranches', { name: confirm.label, n })
+                      : t('ws.confirmDeleteSessionBody', { name: confirm.label });
+                  })()}
+                </>
               )}
             </div>
             <div className="modal-actions">

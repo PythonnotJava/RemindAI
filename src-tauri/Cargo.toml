@@ -75,6 +75,9 @@ pdf-extract = "0.7"
 # 在线访问用 WebSocket
 tungstenite = "0.30"
 
+# 子进程输出解码：Windows 中文系统按 GBK 输出，不是 UTF-8（见 proc.rs 的 decode_output）
+encoding_rs = "0.8"
+
 [profile.release]
 codegen-units = 1
 lto = true

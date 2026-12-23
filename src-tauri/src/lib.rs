@@ -1725,6 +1725,22 @@ fn read_user_skill_body(state: tauri::State<'_, AppState>, name: String) -> ApiR
     }
 }
 
+/// 删除用户导入的全局技能（数据目录 skills/<name> 整个删掉）。
+#[tauri::command]
+fn remove_user_skill(state: tauri::State<'_, AppState>, name: String) -> ApiResult<bool> {
+    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return err("非法的技能名".to_string());
+    }
+    let dir = workspace::global_skills_dir(&root_of(&state)).join(&name);
+    if !dir.is_dir() {
+        return ok(false);
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(_) => ok(true),
+        Err(e) => err(format!("删除失败：{e}")),
+    }
+}
+
 /// 按磁盘路径把技能包导入到全局技能目录（点「导入」按钮走这条）。
 #[tauri::command]
 fn skill_import_zip_global(
@@ -3411,6 +3427,7 @@ pub fn run() {
             read_builtin_skill_body,
             list_user_skills,
             read_user_skill_body,
+            remove_user_skill,
             skill_import_zip_global,
             open_path_external,
             open_url_external,

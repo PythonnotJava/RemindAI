@@ -12,6 +12,7 @@
 import type { LlmProtocol } from '@/core/types';
 import type { WireMessage } from '@/llm/types';
 import { streamWithRecovery } from '@/llm/client';
+import { log } from '@/core/log';
 
 /** 各挡位保留的原文轮数（一个 user 消息算一轮的起点） */
 export const KEEP_TURNS: Record<Fidelity, number> = {
@@ -237,6 +238,21 @@ export interface LlmTarget {
 }
 
 /**
+ * 摘要请求的输出预算（按挡位）。
+ *
+ * 思考型模型（deepseek-v4.1-flash 等）会先写 reasoning 再写正文，而 reasoning
+ * 也吃 max_tokens。以前 balanced 只给 2000：537k prompt 实测 finish_reason=length、
+ * completion_tokens 2000 全是 reasoning_tokens → 正文 0 字 →「摘要为空」→ 这次压缩白做
+ * （2026-12-20 02:08:30 就是这么失败的；同一份输入 28 秒后重试又碰巧成功）。
+ * 给足预算，正文才写得出来。
+ */
+const SUMMARY_MAX_TOKENS: Record<Fidelity, number> = {
+  compact: 8_000,
+  balanced: 16_000,
+  faithful: 24_000,
+};
+
+/**
  * 用同一个模型把一段对话压成摘要。
  *
  * 走非工具、非流式展示的流请求：只收集 text，遇到第一个非 text 事件就停 ——
@@ -248,33 +264,106 @@ export async function summarizeWithModel(
   fidelity: Fidelity,
   signal?: AbortSignal,
 ): Promise<string> {
+  return summarizeTextWithModel(target, renderForSummary(head), fidelity, signal);
+}
+
+/**
+ * 用同一个模型把一段已经渲染好的纯文本整理成摘要。
+ * 分支继承上下文时用渲染好的「会话转写」（见 agent/branch.ts）。
+ */
+export async function summarizeTextWithModel(
+  target: LlmTarget,
+  transcript: string,
+  fidelity: Fidelity,
+  signal?: AbortSignal,
+): Promise<string> {
   const req: WireMessage[] = [
     { role: 'system', content: summaryInstruction(fidelity) },
-    { role: 'user', content: renderForSummary(head) },
+    { role: 'user', content: transcript },
   ];
+  const base = SUMMARY_MAX_TOKENS[fidelity] ?? 16_000;
+
   let text = '';
-  try {
-    for await (const ev of streamWithRecovery({
-      protocol: target.protocol,
-      baseUrl: target.baseUrl,
-      apiKey: target.apiKey,
-      modelId: target.modelId,
-      messages: req,
-      tools: [],
-      maxOutputTokens: fidelity === 'compact' ? 800 : 2000,
-      signal: signal ?? new AbortController().signal,
-    })) {
-      if (ev.type === 'text') {
-        text += ev.text;
-      } else {
-        break;
+  let err = '';
+  let finishReason = '';
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cacheReadTokens = 0;
+  let budget = base;
+  let attempts = 0;
+
+  // 最多两次：第一次用本挡位的预算；正文为空就**再试一次** —— 不管 finish_reason 是什么。
+  //   · finish_reason=length：预算全被 reasoning 吃光 → 第二次把预算加倍
+  //   · finish_reason=stop 但正文 0 字：模型偶发空回复（2026-12-21 20:38 / 20:39 两次）
+  //     → 第二次同预算再来
+  // 以前只在 length 时重试，空回复要等下一个 turn 才碰运气，白多卡一轮。
+  for (let attempt = 0; attempt < 2; attempt++) {
+    attempts = attempt + 1;
+    text = '';
+    err = '';
+    finishReason = '';
+    promptTokens = 0;
+    completionTokens = 0;
+    cacheReadTokens = 0;
+    try {
+      for await (const ev of streamWithRecovery({
+        protocol: target.protocol,
+        baseUrl: target.baseUrl,
+        apiKey: target.apiKey,
+        modelId: target.modelId,
+        messages: req,
+        tools: [],
+        maxOutputTokens: budget,
+        signal: signal ?? new AbortController().signal,
+      })) {
+        if (ev.type === 'text') {
+          text += ev.text;
+        } else if (ev.type === 'done') {
+          finishReason = ev.finishReason ?? '';
+          promptTokens = ev.promptTokens ?? 0;
+          completionTokens = ev.completionTokens ?? 0;
+          cacheReadTokens = ev.cacheReadTokens ?? 0;
+          break;
+        }
+        // reasoning 事件继续读、不 break：推理模型（如 deepseek-v4.1-flash）会先吐
+        // reasoning_content 再来正文；以前一碰 reasoning 就 break → text 还是空 →
+        // 「摘要为空」→ 压缩永远失败（上下文一路涨到 81% 都没压过）。
       }
+    } catch (e) {
+      // 摘要失败：交给 compactMessages 抛错并放弃这次压缩。
+      // 绝不能拿空摘要去替换历史——那等于把前半段对话直接删掉。
+      err = e instanceof Error ? e.message : String(e);
+      break; // 请求本身失败，重发也一样
     }
-  } catch {
-    // 摘要失败：返回空串，由 compactMessages 抛错并放弃这次压缩。
-    // 绝不能拿空摘要去替换历史——那等于把前半段对话直接删掉。
+    const got = text.trim();
+    // 摘要请求的账要能对上：finish_reason / token 用量 / 正文字数。
+    // 没有这条日志时，只能从「摘要为空」的文案猜是预算被吃光还是模型空回复。
+    log(
+      got ? 'info' : 'warn',
+      'agent',
+      `摘要请求（${fidelity}，预算 ${budget} tok，第 ${attempts}/2 次）：prompt ${promptTokens} tok` +
+        `（缓存命中 ${cacheReadTokens}）· 输出 ${completionTokens} tok · ` +
+        `finish_reason=${finishReason || '未知'} · 正文 ${got.length} 字` +
+        (err ? ` · 错误：${err.slice(0, 200)}` : ''),
+    );
+    if (got) break;
+    if (attempt === 0) {
+      // 空正文就再试一次；上次是 length（预算被思考吃光）才加倍预算
+      if (finishReason === 'length') budget = base * 2;
+      continue;
+    }
   }
-  return text.trim();
+
+  const out = text.trim();
+  // 空摘要要带上原因，否则压错误就被 loop 的 catch 吞成「什么都没发生」
+  if (!out && err) throw new Error(`摘要请求失败：${err}`);
+  if (!out && finishReason === 'length') {
+    throw new Error(`摘要为空：输出预算 ${budget} tok 被思考用光（finish_reason=length）`);
+  }
+  if (!out) {
+    throw new Error(`摘要为空：finish_reason=${finishReason || '未知'}，重试一次后正文仍是 0 字`);
+  }
+  return out;
 }
 
 function countTurns(messages: WireMessage[]): number {

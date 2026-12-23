@@ -112,6 +112,11 @@ interface AppState {
   selectWorkspace: (id: string) => Promise<void>;
 
   createSession: (workspaceId: string) => Promise<void>;
+  /**
+   * 从父会话分叉出一个新会话（分支）：继承 context 摘要，独立消息；
+   * 命名「分支 n」/ 不可删除 / 父会话删除时级联删除。返回新会话 id。
+   */
+  createBranch: (parentId: string, inheritedSummary: string) => Promise<string | null>;
   selectSession: (id: string) => Promise<void>;
   renameSession: (id: string, title: string) => Promise<void>;
   /** 局部更新会话字段（切换模型卡等） */
@@ -176,6 +181,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   permissionMode: 'full',
   alwaysAllowTools: [],
   headlessAutoApprove: false,
+  // 无人值守模式默认开：预算用尽自动继续，不用人守着点「继续」
+  unattendedMode: true,
   themeMode: 'system',
   locale: 'zh',
   compactionFidelity: 'balanced',
@@ -596,17 +603,85 @@ export const useApp = create<AppState>((set, get) => ({
 
   async deleteSession(id) {
     const gone = get().sessions.find((s) => s.id === id);
+    // 分支不可单独删除（只能随父会话一起没）。界面也不给删除按钮，这里兜底。
+    if (gone?.parentId) return;
+    // 父会话删除时，挂在它下面的分支一并删除
+    const doomed = new Set<string>([id]);
+    for (const s of get().sessions) {
+      if (s.parentId === id) doomed.add(s.id);
+    }
     if (gone && get().lastSessionByWs[gone.workspaceId] === id) {
       const { [gone.workspaceId]: _drop, ...rest } = get().lastSessionByWs;
       set({ lastSessionByWs: rest });
     }
-    const sessions = get().sessions.filter((s) => s.id !== id);
+    // 如果当前停在要删的分支上，也要清掉活动会话
+    const activeGone = doomed.has(get().activeSessionId ?? '');
+    const messagesBySession = { ...get().messagesBySession };
+    for (const sid of doomed) {
+      delete messagesBySession[sid];
+      if (messagesCache) delete messagesCache[sid];
+    }
+    const sessions = get().sessions.filter((s) => !doomed.has(s.id));
     set({
       sessions,
-      activeSessionId: get().activeSessionId === id ? null : get().activeSessionId,
-      messages: get().activeSessionId === id ? [] : get().messages,
+      messagesBySession,
+      activeSessionId: activeGone ? null : get().activeSessionId,
+      messages: activeGone ? [] : get().messages,
     });
     await saveSlot('sessions', sessions);
+    // 消息槽位里也把被删会话（含分支）的记录清掉，别留尸体
+    if (messagesCache) {
+      const snapshot = { ...messagesCache };
+      messagesWriteChain = messagesWriteChain
+        .then(() => saveSlot('messages', snapshot))
+        .catch(() => undefined);
+      await messagesWriteChain;
+    }
+  },
+
+  async createBranch(parentId, inheritedSummary) {
+    const parent = get().sessions.find((s) => s.id === parentId);
+    if (!parent) return null;
+    // 同父下取最小未用序号（分支不能删，正常就是 1、2、3…递增）
+    const used = new Set(
+      get()
+        .sessions.filter((s) => s.parentId === parentId)
+        .map((s) => s.branchIndex ?? 0),
+    );
+    let n = 1;
+    while (used.has(n)) n++;
+    const now = new Date().toISOString();
+    const s: Session = {
+      id: uid(),
+      workspaceId: parent.workspaceId,
+      title: t('store.branchTitle', { n }),
+      createdAt: now,
+      updatedAt: now,
+      modelCardId: parent.modelCardId,
+      parentId,
+      branchIndex: n,
+      inheritedSummary,
+    };
+    const sessions = [s, ...get().sessions];
+    set({
+      sessions,
+      activeSessionId: s.id,
+      messages: [],
+      messagesBySession: { ...get().messagesBySession, [s.id]: [] },
+      running: false,
+      streamingText: '',
+      streamingReasoning: '',
+      streamingToolCalls: [],
+    });
+    set({ lastSessionByWs: { ...get().lastSessionByWs, [parent.workspaceId]: s.id } });
+    await saveSlot('sessions', sessions);
+    void saveSlot('ui_state', {
+      sessionId: s.id,
+      workspaceId: parent.workspaceId,
+      tab: get().lastTab,
+      lastSessionByWs: get().lastSessionByWs,
+    });
+    return s.id;
   },
 
   setMcpError(serverId: string, message: string | null) {
@@ -776,22 +851,22 @@ export const useApp = create<AppState>((set, get) => ({
     const ws = get().workspaces.find((w) => w.id === get().activeWorkspaceId);
     if (!ws) return;
     try {
-      await api.unlinkSkill(ws.path, name);
-      const wsSkills = await api.listSkills(ws.path);
-      // 内置技能：开了就拼在最前面，对所有工作区都生效
-      let builtins: typeof wsSkills = [];
-      try {
-        const enabled = get().settings.enabledBuiltinSkills ?? [];
-        builtins = (await api.listBuiltinSkills()).filter((b) =>
-          enabled.includes(b.name),
-        );
-      } catch {
-        // 资源缺失时不影响工作区技能
+      if (get().userSkillNames.includes(name)) {
+        // 用户导入的全局技能是数据目录里的一份拷贝 —— 「卸载」就是删掉这份目录
+        await api.removeUserSkill(name);
+        const enabledUser = get().settings.enabledUserSkills ?? [];
+        if (enabledUser.includes(name)) {
+          await get().updateSettings({
+            enabledUserSkills: enabledUser.filter((x) => x !== name),
+          });
+        }
+      } else {
+        // 工作区技能是链接：只删链接，不动技能目录本身
+        await api.unlinkSkill(ws.path, name);
       }
-      set({
-        skills: [...builtins, ...wsSkills],
-        builtinSkillNames: builtins.map((b) => b.name),
-      });
+      // 重新读一遍（内置 + 全局用户 + 工作区），别手拼列表 —— 之前漏了 userSkills，
+      // 点全局技能的垃圾桶是空操作，列表却先把它抹掉，刷新后又冒回来。
+      await get().refreshSkills();
       get().toast('success', `已移除技能 ${name}`);
     } catch (e) {
       get().toast('error', e instanceof Error ? e.message : String(e));

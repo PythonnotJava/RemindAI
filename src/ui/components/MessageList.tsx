@@ -3,11 +3,11 @@
 // 每条消息包含：角色 → 思考折叠区 → 工具调用卡片 → 附件 → 正文（Markdown）→ 操作行。
 // 操作行悬停才出现，避免界面被一堆按钮占满。
 
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { Fragment, useEffect, useRef, useState, type RefObject } from 'react';
 import { ThinkingBlock } from '@/ui/components/ThinkingBlock';
 import { ImageViewer } from '@/ui/components/ImageViewer';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { isLocalPath, stripExtendedPrefix } from '@/core/paths';
+import { isLocalPath, resolveLocalImagePath, stripExtendedPrefix } from '@/core/paths';
 import { useApp } from '@/state/store';
 import { avatarSrc } from '@/ui/avatar';
 import {
@@ -60,10 +60,82 @@ interface Props {
   onExportOne?: (m: Message) => void;
   /** 供长截图使用的外部 ref */
   containerRef?: RefObject<HTMLDivElement | null>;
+  /**
+   * 已折叠的轮（根用户消息 id）。由 ChatPage 持有 —— 它顶栏的
+   * 「全部折叠 / 全部展开」按钮和这里的单轮「折叠本轮」共用同一份状态。
+   * 不传（单独渲染 / 测试）时退回组件本地状态。
+   */
+  foldedTurns?: ReadonlySet<string>;
+  /** 切换某一轮的折叠状态；不传时组件本地改 */
+  onToggleFold?: (key: string) => void;
 }
 
 /** 每页条数。太小会频繁加载，太大会失去分页意义。 */
 const PAGE = 30;
+
+// ── 对话折叠 ──
+//
+// 一轮 = 一条「根」用户消息（不是 inserted）→ 下一条根用户消息之前的**全部**消息：
+// 中途插入的用户消息、assistant 的思考 / 工具卡 / 正文 / 生成图、完成标记、报错……
+// 折叠只改变显示（把这一轮除根用户消息外的消息藏掉 + 一行汇总），
+// 不动消息数据、不改既有样式。
+const FOLD_STORAGE_KEY = 'remindai.folded-turns.v1';
+
+interface TurnGroup {
+  /** 根用户消息 id（折叠状态按它记）；顶部被分页切开的半轮没有根 */
+  key: string;
+  head?: Message;
+  rest: Message[];
+}
+
+/** 按「根用户消息」把消息列表切成轮 */
+export function groupTurns(messages: Message[]): TurnGroup[] {
+  const rounds: TurnGroup[] = [];
+  for (const m of messages) {
+    if (m.role === 'user' && !m.inserted) {
+      rounds.push({ key: m.id, head: m, rest: [] });
+    } else if (rounds.length > 0) {
+      rounds[rounds.length - 1]!.rest.push(m);
+    } else {
+      // 顶部被 pageTail 切掉的半轮：没有根用户消息 → 不能折叠
+      rounds.push({ key: `__partial_${m.id}`, head: undefined, rest: [m] });
+    }
+  }
+  return rounds;
+}
+
+export function loadFoldedTurns(): Set<string> {
+  try {
+    if (typeof localStorage === 'undefined') return new Set();
+    const raw = localStorage.getItem(FOLD_STORAGE_KEY);
+    if (!raw) return new Set();
+    const arr: unknown = JSON.parse(raw);
+    return new Set(
+      Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [],
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveFoldedTurns(set: Set<string>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(FOLD_STORAGE_KEY, JSON.stringify([...set]));
+  } catch {
+    /* 存不了只影响记住状态，不影响折叠 */
+  }
+}
+
+/**
+ * 本会话里可折叠的轮（根用户消息 id，后面至少还有一条消息）。
+ * 「全部折叠」用它的整段结果 —— 不只当前这一页，之后「加载更早」露出来的轮次也已经折好。
+ */
+export function foldableTurnKeys(messages: Message[]): string[] {
+  return groupTurns(messages)
+    .filter((g) => g.head && g.rest.length > 0)
+    .map((g) => g.key);
+}
 
 export function MessageList({
   messages,
@@ -77,6 +149,8 @@ export function MessageList({
   onDelete,
   onExportOne,
   containerRef,
+  foldedTurns: foldedTurnsProp,
+  onToggleFold,
 }: Props) {
   const ref = useRef<HTMLDivElement | null>(null);
   const t = useT();
@@ -123,6 +197,24 @@ export function MessageList({
   const prevSessionKey = useRef(sessionKey);
 
   const { visible, hidden } = pageTail(messages, windowSize);
+
+  // 折叠状态：ChatPage 传下来就用它的（顶栏的「全部折叠 / 全部展开」改的是同一份）；
+  // 单独渲染 MessageList 时（测试 / 其它宿主）退回本地状态 + localStorage。
+  const [localFolded, setLocalFolded] = useState<Set<string>>(() => loadFoldedTurns());
+  const foldedTurns = foldedTurnsProp ?? localFolded;
+  const toggleTurnFold = (key: string) => {
+    if (onToggleFold) {
+      onToggleFold(key);
+      return;
+    }
+    setLocalFolded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      saveFoldedTurns(next);
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (prevSessionKey.current !== sessionKey) {
@@ -258,20 +350,59 @@ export function MessageList({
         </button>
       )}
 
-      {visible.map((m) => {
-        if (m.role === 'assistant' && !m.content && running) return null;
-        return (
-          <MessageItem
-            key={m.id}
-            msg={m}
-            onRegenerate={onRegenerate}
-            onContinue={onContinue}
-            onEdit={onEdit}
-            onDelete={onDelete}
-            onExportOne={onExportOne}
-          />
-        );
-      })}
+      {(() => {
+        // 正在跑时，最后那条空的 assistant 占位由下面的 running 块代画。
+        // 但**之前**那些 content 为空、只剩工具卡的消息（上一轮被打断/出错的那条）
+        // 必须照样显示 —— 以前是一刀切把所有空 content 的 assistant 都藏起来，
+        // 于是一按「继续」它们就凭空消失，看起来像刚才什么都没发生。
+        const lastVisible = running ? visible[visible.length - 1] : undefined;
+        const livePlaceholderId =
+          lastVisible && lastVisible.role === 'assistant' && !lastVisible.content
+            ? lastVisible.id
+            : '';
+        const renderMsg = (m: Message) => {
+          if (m.id === livePlaceholderId) return null;
+          return (
+            <MessageItem
+              key={m.id}
+              msg={m}
+              onRegenerate={onRegenerate}
+              onContinue={onContinue}
+              onEdit={onEdit}
+              onDelete={onDelete}
+              onExportOne={onExportOne}
+            />
+          );
+        };
+        return groupTurns(visible).map((g) => {
+          if (!g.head) return g.rest.map(renderMsg);
+          const folded = foldedTurns.has(g.key);
+          return (
+            <Fragment key={g.key}>
+              <MessageItem
+                key={g.head.id}
+                msg={g.head}
+                // 只有后面真有内容可折的时候才给折叠按钮
+                fold={
+                  g.rest.length > 0
+                    ? { folded, onToggle: () => toggleTurnFold(g.key) }
+                    : undefined
+                }
+                onRegenerate={onRegenerate}
+                onContinue={onContinue}
+                onEdit={onEdit}
+                onDelete={onDelete}
+                onExportOne={onExportOne}
+              />
+              {folded ? (
+                <FoldSummary round={g} onExpand={() => toggleTurnFold(g.key)} />
+              ) : (
+                g.rest.map(renderMsg)
+              )}
+            </Fragment>
+          );
+        });
+      })()}
 
 
       {running && (
@@ -352,8 +483,26 @@ export function MessageList({
   );
 }
 
+/** 本地时间显示：用户消息的发送时间（普通 / 插入），以及任务完成标记的结束时间。 */
+function SentTime({ createdAt }: { createdAt: string }) {
+  if (!createdAt) return null;
+  const sent = new Date(createdAt);
+  if (!Number.isFinite(sent.getTime())) return null;
+
+  const clock = sent.toTimeString().slice(0, 8);
+  const month = String(sent.getMonth() + 1).padStart(2, '0');
+  const day = String(sent.getDate()).padStart(2, '0');
+  const full = `${sent.getFullYear()}-${month}-${day} ${clock}`;
+  return (
+    <time className="msg-sent-time" dateTime={createdAt} title={full}>
+      {clock}
+    </time>
+  );
+}
+
 function MessageItem({
   msg,
+  fold,
   onRegenerate,
   onContinue,
   onEdit,
@@ -361,6 +510,8 @@ function MessageItem({
   onExportOne,
 }: {
   msg: Message;
+  /** 根用户消息的对话折叠（这一轮的其余消息已收起时 folded=true） */
+  fold?: { folded: boolean; onToggle: () => void };
   onRegenerate?: (id: string) => void;
   onContinue?: (id: string) => void;
   onEdit?: (id: string, text: string) => void;
@@ -371,6 +522,11 @@ function MessageItem({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(msg.content);
   const [copied, setCopied] = useState(false);
+  const toast = useApp((s) => s.toast);
+  // 相对路径的「本轮产出」要按当前工作区根目录解析成绝对路径（同 Markdown 本地图）
+  const workspacePath = useApp(
+    (s) => s.workspaces.find((w) => w.id === s.activeWorkspaceId)?.path ?? null,
+  );
 
   if (msg.role === 'tool') return null;
   const isUser = msg.role === 'user';
@@ -433,7 +589,20 @@ function MessageItem({
         <MsgAvatar role={isUser ? 'user' : 'assistant'} />
         {isUser ? t('chat.roleYou') : t('chat.roleAssistant')}
         {msg.inserted && <span className="inserted-tag">{t('chat.insertedTag')}</span>}
+        {isUser && <SentTime createdAt={msg.createdAt} />}
         {msg.interrupted && <span className="interrupted-tag">{t('chat.interrupted')}</span>}
+        {fold && (
+          <button
+            type="button"
+            className="msg-fold-btn"
+            aria-expanded={!fold.folded}
+            title={fold.folded ? t('chat.unfoldTurn') : t('chat.foldTurn')}
+            onClick={fold.onToggle}
+          >
+            {fold.folded ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+            <span>{fold.folded ? t('chat.unfoldTurn') : t('chat.foldTurn')}</span>
+          </button>
+        )}
       </div>
 
       {/* 画出来的图直接摆在消息里，不埋在折叠的工具卡中 */}
@@ -495,8 +664,22 @@ function MessageItem({
             <button
               key={f}
               className="turn-file"
-              title={t('chat.clickCopyPath', { path: f })}
-              onClick={() => void copyText(f)}
+              title={t('chat.clickOpenPath', { path: f })}
+              onClick={() => {
+                const abs = resolveLocalImagePath(f, workspacePath);
+                void api.openPathExternal(abs).catch((e: unknown) =>
+                  toast(
+                    'error',
+                    t('md.openFailed', { msg: e instanceof Error ? e.message : String(e) }),
+                  ),
+                );
+              }}
+              // 原来是「点击 = 复制路径」；现在主操作改用系统默认应用打开，
+              // 复制路径挪到右键（仍保留这个能力）。
+              onContextMenu={(e) => {
+                e.preventDefault();
+                void copyText(f);
+              }}
             >
               <FileText size={11} />
               {f.split(/[\\/]/).pop() || f}
@@ -612,6 +795,14 @@ function MessageItem({
           <div className="msg-error-body">
             <div className="msg-error-title">{msg.error.message}</div>
             {msg.error.hint && <div className="msg-error-hint">{msg.error.hint}</div>}
+            {/* 上游原文：默认折叠（<details> 不带 open），平时只露结论 + 怎么办，
+                排查时点开看原文（URL / tls 报错串之类）。 */}
+            {msg.error.detail && (
+              <details className="msg-error-detail">
+                <summary>{t('chat.errDetail')}</summary>
+                <pre>{msg.error.detail}</pre>
+              </details>
+            )}
           </div>
           <div className="msg-error-actions">
             <button
@@ -658,9 +849,32 @@ function MessageItem({
       {msg.completed && !msg.error && (
         <div className="msg-done" role="status">
           <span aria-hidden="true">🎉</span> {t('chat.taskDone')}
+          {msg.completedAt && (
+            <>
+              <span aria-hidden="true" className="msg-done-sep">·</span>
+              <SentTime createdAt={msg.completedAt} />
+            </>
+          )}
         </div>
       )}
     </div>
+  );
+}
+
+/** 折叠后的一行汇总：点一下展开这一轮 */
+function FoldSummary({ round, onExpand }: { round: TurnGroup; onExpand: () => void }) {
+  const t = useT();
+  const tools = round.rest.reduce((n, m) => n + (m.toolCalls?.length ?? 0), 0);
+  return (
+    <button
+      type="button"
+      className="msg-fold-summary"
+      title={t('chat.unfoldTurn')}
+      onClick={onExpand}
+    >
+      <ChevronRight size={12} />
+      <span>{t('chat.turnFoldedSummary', { n: round.rest.length, tools })}</span>
+    </button>
   );
 }
 

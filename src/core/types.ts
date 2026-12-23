@@ -41,6 +41,18 @@ export interface Session {
   modelCardId: string;
   /** 该会话累计消耗的 token（用于展示，不参与预算） */
   totalTokens?: number;
+  // ── 分支（分叉会话）──
+  /** 父会话 id：有值 = 这是从该会话分叉出来的分支（分支不可删除，父会话删除时级联删除） */
+  parentId?: string;
+  /** 分支序号（命名「分支 n」用，同一父会话下从 1 递增） */
+  branchIndex?: number;
+  /**
+   * 从父会话继承的上下文摘要（纯文本，模型可见 / 界面不显示成一条消息）。
+   *
+   * 不放进 messages：放进去会被当成一条助手回答渲染出来。发请求时由 ChatPage
+   * 作为开头 system 消息注入（压缩时作为 leading system 保留）。
+   */
+  inheritedSummary?: string;
 }
 
 // ───────────────────────────── 消息 ─────────────────────────────
@@ -86,6 +98,13 @@ export interface Message {
    */
   completed?: boolean;
   /**
+   * 「任务完成」那一刻（ISO 时间）。显示在 🎉 标记后面的结束时间点。
+   *
+   * 只有这次真正跑完（completed=true）时才会写；老消息没有这个字段 →
+   * 界面上照旧只显示「🎉 任务完成」，不瞎补一个结束时间。
+   */
+  completedAt?: string;
+  /**
    * 这一轮请求失败（网络 / 鉴权 / 限流 / 上下文超长）。
    *
    * 只用于界面展示：不进上下文（toWire 只取 role/content），
@@ -96,6 +115,13 @@ export interface Message {
     message: string;
     /** 建议用户怎么做（"点重试"、"调小上下文"…） */
     hint?: string;
+    /**
+     * 上游 / 程序给的原始报错文本。
+     *
+     * 卡片里默认折叠（<details>），点开才看 —— 平时只露「一句话结论 + 怎么办」，
+     * 排查时才要原文（URL、tls 报错串之类）。
+     */
+    detail?: string;
     at: string;
     /**
      * 用户已经点过「继续」了。
@@ -196,6 +222,13 @@ export interface AppSettings {
    * 打开后：这两种通道在 manual 下也自动批准（等于把前端那次点击省了）。
    */
   headlessAutoApprove?: boolean;
+  /**
+   * 无人值守模式（默认开）。
+   *
+   * 开：预算用尽（硬顶）后**自动继续** —— 相当于替你点一下「继续」，不等人。
+   * 关：预算用尽就停在那儿，把「用尽前已经做了什么」说清楚，等你点「继续」。
+   */
+  unattendedMode?: boolean;
   themeMode: 'system' | 'light' | 'dark' | 'twilight';
   locale: 'zh' | 'en';
   /** 上下文压缩保真档位：精简 / 均衡 / 保真 */

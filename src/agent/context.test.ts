@@ -16,6 +16,22 @@ import {
 } from './context';
 import type { WireMessage } from '@/llm/types';
 
+/** 摘要请求的留痕日志（log(...)）都收到这里 */
+const logHook = vi.hoisted(() => ({
+  rows: [] as Array<{ level: string; scope: string; message: string }>,
+}));
+vi.mock('@/core/log', () => ({
+  log: (level: string, scope: string, message: string) => {
+    logHook.rows.push({ level, scope, message });
+  },
+  logInfo: (scope: string, message: string) => {
+    logHook.rows.push({ level: 'info', scope, message });
+  },
+  logError: (scope: string, message: string) => {
+    logHook.rows.push({ level: 'error', scope, message });
+  },
+}));
+
 function user(text: string): WireMessage {
   return { role: 'user', content: text };
 }
@@ -201,6 +217,149 @@ describe('summarizeWithModel', () => {
     expect(sent[0]?.content).toContain('## 用户目标');
     expect(sent[1]?.role).toBe('user');
     expect(sent[1]?.content).toContain('【用户】');
+    vi.doUnmock('@/llm/client');
+  });
+
+  it('推理模型先吐 reasoning 也能拿到正文（以前一碰 reasoning 就 break → 摘要为空）', async () => {
+    vi.doMock('@/llm/client', () => ({
+      streamWithRecovery: async function* () {
+        yield { type: 'reasoning', text: '先想一想要怎么总结……' };
+        yield { type: 'text', text: '要点甲' };
+        yield { type: 'text', text: '、要点乙' };
+        yield { type: 'done', toolCalls: [] };
+      },
+    }));
+    vi.resetModules();
+    const mod = await import('./context');
+    const out = await mod.summarizeWithModel(
+      { protocol: 'openai', baseUrl: 'http://x', apiKey: 'k', modelId: 'm' },
+      conversation(2),
+      'balanced',
+    );
+    expect(out).toBe('要点甲、要点乙');
+    vi.doUnmock('@/llm/client');
+  });
+
+  it('摘要请求失败要把原因带出来，不能吞成空摘要', async () => {
+    vi.doMock('@/llm/client', () => ({
+      streamWithRecovery: async function* () {
+        throw new Error('boom 401');
+      },
+    }));
+    vi.resetModules();
+    const mod = await import('./context');
+    await expect(
+      mod.summarizeWithModel(
+        { protocol: 'openai', baseUrl: 'http://x', apiKey: 'k', modelId: 'm' },
+        conversation(2),
+        'balanced',
+      ),
+    ).rejects.toThrow('摘要请求失败：boom 401');
+    vi.doUnmock('@/llm/client');
+  });
+
+  it('finish_reason=length 且正文为空（预算被 reasoning 吃光）→ 加倍预算重试一次', async () => {
+    const budgets: number[] = [];
+    vi.doMock('@/llm/client', () => ({
+      streamWithRecovery: async function* (args: { maxOutputTokens: number }) {
+        budgets.push(args.maxOutputTokens);
+        if (budgets.length === 1) {
+          yield { type: 'reasoning', text: '想……' };
+          yield { type: 'done', toolCalls: [], finishReason: 'length' };
+          return;
+        }
+        yield { type: 'text', text: '要点甲' };
+        yield { type: 'done', toolCalls: [], finishReason: 'stop' };
+      },
+    }));
+    vi.resetModules();
+    const mod = await import('./context');
+    const out = await mod.summarizeWithModel(
+      { protocol: 'openai', baseUrl: 'http://x', apiKey: 'k', modelId: 'm' },
+      conversation(2),
+      'balanced',
+    );
+    expect(out).toBe('要点甲');
+    // 第一把 16000（balanced 新预算），被吃光后加倍到 32000
+    expect(budgets).toEqual([16000, 32000]);
+    vi.doUnmock('@/llm/client');
+  });
+
+  it('finish_reason=stop 但正文为空（模型偶发空回复）→ 同预算再试一次，日志带用量与原因', async () => {
+    const budgets: number[] = [];
+    let n = 0;
+    logHook.rows.length = 0;
+    vi.doMock('@/llm/client', () => ({
+      streamWithRecovery: async function* (args: { maxOutputTokens: number }) {
+        budgets.push(args.maxOutputTokens);
+        n++;
+        yield { type: 'reasoning', text: '想了很久……' };
+        if (n === 1) {
+          yield {
+            type: 'done',
+            toolCalls: [],
+            finishReason: 'stop',
+            promptTokens: 500000,
+            completionTokens: 3000,
+            cacheReadTokens: 490000,
+          };
+          return;
+        }
+        yield { type: 'text', text: '要点甲' };
+        yield {
+          type: 'done',
+          toolCalls: [],
+          finishReason: 'stop',
+          promptTokens: 500000,
+          completionTokens: 1200,
+          cacheReadTokens: 0,
+        };
+      },
+    }));
+    vi.resetModules();
+    const mod = await import('./context');
+    const out = await mod.summarizeWithModel(
+      { protocol: 'openai', baseUrl: 'http://x', apiKey: 'k', modelId: 'm' },
+      conversation(2),
+      'balanced',
+    );
+    expect(out).toBe('要点甲');
+    // 不是 length：不翻倍，但照样重试
+    expect(budgets).toEqual([16000, 16000]);
+    const logs = logHook.rows.filter((r) => r.message.startsWith('摘要请求'));
+    expect(logs).toHaveLength(2);
+    expect(logs[0]!.level).toBe('warn');
+    expect(logs[0]!.message).toContain('第 1/2 次');
+    expect(logs[0]!.message).toContain('finish_reason=stop');
+    expect(logs[0]!.message).toContain('正文 0 字');
+    expect(logs[0]!.message).toContain('prompt 500000 tok');
+    expect(logs[0]!.message).toContain('输出 3000 tok');
+    expect(logs[0]!.message).toContain('缓存命中 490000');
+    expect(logs[1]!.level).toBe('info');
+    expect(logs[1]!.message).toContain('第 2/2 次');
+    expect(logs[1]!.message).toContain('正文 3 字');
+    vi.doUnmock('@/llm/client');
+  });
+
+  it('两次都空（finish_reason=stop）→ 抛「摘要为空」并带上 finish_reason，不返回空串', async () => {
+    const budgets: number[] = [];
+    vi.doMock('@/llm/client', () => ({
+      streamWithRecovery: async function* (args: { maxOutputTokens: number }) {
+        budgets.push(args.maxOutputTokens);
+        yield { type: 'reasoning', text: '想……' };
+        yield { type: 'done', toolCalls: [], finishReason: 'stop', promptTokens: 1, completionTokens: 2 };
+      },
+    }));
+    vi.resetModules();
+    const mod = await import('./context');
+    await expect(
+      mod.summarizeWithModel(
+        { protocol: 'openai', baseUrl: 'http://x', apiKey: 'k', modelId: 'm' },
+        conversation(2),
+        'balanced',
+      ),
+    ).rejects.toThrow('finish_reason=stop');
+    expect(budgets).toEqual([16000, 16000]);
     vi.doUnmock('@/llm/client');
   });
 });

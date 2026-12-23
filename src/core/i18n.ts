@@ -77,6 +77,11 @@ const DICT: Dict = {
     zh: '将永久删除对话「{name}」，此操作无法撤销。',
     en: 'Chat "{name}" will be permanently deleted. This cannot be undone.',
   },
+  'ws.confirmDeleteSessionBodyBranches': {
+    zh: '将永久删除对话「{name}」及其下的 {n} 个分支，此操作无法撤销。',
+    en: 'Chat "{name}" and its {n} branch(es) will be permanently deleted. This cannot be undone.',
+  },
+  'ws.branchLocked': { zh: '分支（不可删除，随原对话一起删除）', en: 'Branch (cannot be deleted; removed with its chat)' },
   'ws.pickBackup': { zh: '选择备份文件', en: 'Choose backup file' },
   'ws.restoreNote': {
     zh: '恢复是「只增不删」的：已存在的对话会被跳过，不会覆盖你现在的数据。',
@@ -127,6 +132,14 @@ const DICT: Dict = {
   'loop.cont.completed': { zh: '任务已完成', en: 'Task completed' },
   'chat.autoStop': { zh: '停止自动继续：{reason}', en: 'Stopped auto-continue: {reason}' },
   'chat.budgetExtended': { zh: '预算已续期：{reason}', en: 'Budget extended: {reason}' },
+  'chat.budgetAutoContinue': {
+    zh: '预算用尽 → 无人值守模式：自动继续（第 {n} 次）',
+    en: 'Budget ran out → unattended mode: auto-continuing (#{n})',
+  },
+  'chat.budgetAutoContinueLimit': {
+    zh: '预算用尽 → 已连续自动继续 {n} 次，先停下 —— 看一眼进度再点「继续」',
+    en: 'Budget ran out → auto-continued {n} times in a row; pausing — review, then hit Continue',
+  },
 
   // ── 模型 ──
   'models.avatar': { zh: '头像', en: 'Avatar' },
@@ -400,6 +413,11 @@ const DICT: Dict = {
     zh: '在线 API / 对外 API 桥这些没人点确认条的通道，在「手动模式」下是否自动放行。不勾：它们同样守手动模式 —— 需要确认的工具会被直接拒绝（以前这两条通道根本不走审批，手动模式等于被绕过）。',
     en: 'Whether the API/online channels (no one to click the confirm bar) auto-approve in Manual mode. Off: they also honour Manual — confirm-required tools are rejected (they used to bypass approvals entirely).',
   },
+  'settings.unattended': { zh: '无人值守模式', en: 'Unattended mode' },
+  'settings.unattendedHint': {
+    zh: '预算用尽后自动继续（相当于替你点「继续」）；关掉则停下，并告诉你用尽前已经做了什么。',
+    en: 'Auto-continue when the budget runs out (as if you clicked Continue). Off: it stops and tells you what it had done before running out.',
+  },
   'settings.androidTitle': { zh: '手机（Android）', en: 'Phone (Android)' },
   'settings.androidPin': { zh: '解锁 PIN', en: 'Unlock PIN' },
   'settings.androidPinHint': {
@@ -484,7 +502,10 @@ const DICT: Dict = {
   'online.add': { zh: '添加', en: 'Add' },
   'chat.imgToImg': { zh: '图生图', en: 'Image to image' },
   'chat.txtToImg': { zh: '文生图', en: 'Text to image' },
-  'chat.clickCopyPath': { zh: '{path}（点击复制路径）', en: '{path} (click to copy path)' },
+  'chat.clickOpenPath': {
+    zh: '{path}（点击用系统默认应用打开，右键复制路径）',
+    en: '{path} (click to open with the default app; right-click to copy path)',
+  },
   'chat.rows': { zh: '{n} 行', en: '{n} lines' },
   'chat.items': { zh: '{n} 项', en: '{n} items' },
   'chat.commands': { zh: '{n} 条命令', en: '{n} commands' },
@@ -879,6 +900,10 @@ const DICT: Dict = {
   'budget.tokens': { zh: 'Token', en: 'Tokens' },
   'budget.time': { zh: '时长', en: 'Time' },
   'budget.exhausted': { zh: '预算已用尽，可以继续', en: 'Budget exhausted — you can continue' },
+  'budget.exhaustedSummary': {
+    zh: '用尽前：{turns} 轮 · {tools} 次工具调用 · {tokens} tok · {time}（详细进度见上面这条回复）',
+    en: 'Before it ran out: {turns} turns · {tools} tool calls · {tokens} tok · {time} (see the reply above for details)',
+  },
   'budget.continue': { zh: '继续', en: 'Continue' },
   'budget.continuePrompt': { zh: '继续完成刚才的任务。', en: 'Continue the task you were working on.' },
   'slash.title': { zh: '斜杠命令', en: 'Slash commands' },
@@ -902,6 +927,31 @@ const DICT: Dict = {
   'pet.debugHappy': { zh: '开心', en: 'Happy' },
   'pet.debugMad': { zh: '生气', en: 'Mad' },
   'chat.loadEarlier': { zh: '加载更早的 {n} 条消息', en: 'Load {n} earlier messages' },
+  'chat.foldTurn': { zh: '折叠本轮', en: 'Collapse turn' },
+  'chat.unfoldTurn': { zh: '展开本轮', en: 'Expand turn' },
+  'chat.foldAll': { zh: '全部折叠', en: 'Collapse all' },
+  'chat.unfoldAll': { zh: '全部展开', en: 'Expand all' },
+  'chat.branch': { zh: '另起分支（继承上下文摘要）', en: 'Branch from this chat (inherit context summary)' },
+  'chat.branchBusy': { zh: '正在生成分支…', en: 'Creating branch…' },
+  'chat.branchConfirmTitle': { zh: '另起分支？', en: 'Start a branch?' },
+  'chat.branchConfirmBody': {
+    zh: '将把当前对话（{n} 条消息）总结成上下文摘要，新开一个继承它的「分支」。分支的界面和普通对话一样，但它是这份对话的分支；分支一旦创建不可删除，只有原对话被删除时才会一并删除。',
+    en: 'The current chat ({n} messages) will be summarized into a context summary and a new "Branch" inheriting it will open. The branch looks like a normal chat, but it belongs to this chat; once created it cannot be deleted on its own — only when the original chat is deleted.',
+  },
+  'chat.branchCreated': { zh: '已另起分支', en: 'Branch created' },
+  'chat.branchFailed': { zh: '另起分支失败：{msg}', en: 'Branch failed: {msg}' },
+  'chat.branchEmpty': { zh: '当前对话没有可总结的内容', en: 'Nothing to summarize in this chat' },
+  'chat.branchTagHint': {
+    zh: '这是某条对话的分支，继承了它的上下文摘要（分支不可删除）',
+    en: 'This is a branch of a chat and inherits its context summary (branches cannot be deleted)',
+  },
+  'chat.branchFrom': { zh: '来自「{parent}」', en: 'from "{parent}"' },
+  'chat.branchParentGone': { zh: '原对话', en: 'original chat' },
+  'chat.branchGoParent': { zh: '回到原对话', en: 'Go to the original chat' },
+  'chat.turnFoldedSummary': {
+    zh: '已折叠本轮 {n} 条消息 · {tools} 次工具调用 · 点击展开',
+    en: 'Turn folded · {n} messages · {tools} tool calls · click to expand',
+  },
   'chat.edit': { zh: '编辑', en: 'Edit' },
   'chat.regenerate': { zh: '重新生成', en: 'Regenerate' },
   'chat.exportOne': { zh: '导出这条', en: 'Export this message' },
@@ -927,10 +977,11 @@ const DICT: Dict = {
   'chat.errHint.timeout': { zh: '任务可能太重，拆小一点再试。', en: 'The task may be too heavy — split it up.' },
   'chat.errHint.server': { zh: '上游有故障，稍后重试。', en: 'Upstream is having trouble — retry later.' },
   'chat.errHint.stalled': {
-    zh: '已自动重试 3 次。看上面最后一次工具报错（多半是命令失败或超时），修掉后点「继续」接着做。',
-    en: '3 auto-retries failed. Check the last tool error above (usually a failing or timed-out command), fix it, then hit Continue.',
+    zh: '已自动重试 3 次。看上面最后一次报错或模型回复，处理掉后点「继续」接着做。',
+    en: '3 auto-retries failed. Check the last error or reply above, address it, then hit Continue.',
   },
   'chat.errHint.other': { zh: '点「继续」再跑一次，或查看日志里的详情。', en: 'Hit Continue, or check the logs for details.' },
+  'chat.errDetail': { zh: '报错详情', en: 'Error details' },
   'chat.retryNow': { zh: '重试', en: 'Retry' },
   'chat.continueRun': { zh: '继续', en: 'Continue' },
   'chat.continued': { zh: '已继续', en: 'Continued' },
@@ -1245,6 +1296,7 @@ const DICT: Dict = {
     en: 'Workspace removed (the folder on disk was NOT deleted)',
   },
   'store.newSession': { zh: '新对话', en: 'New chat' },
+  'store.branchTitle': { zh: '分支 {n}', en: 'Branch {n}' },
   'store.backupNoSessions': { zh: '备份文件里没有会话', en: 'The backup contains no chats' },
   'store.backupSkipped': {
     zh: '没有新会话可恢复（{n} 个已存在，未覆盖）',

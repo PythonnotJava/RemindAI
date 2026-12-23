@@ -75,7 +75,7 @@ vi.mock('@/ui/api', () => ({
   },
 }));
 
-import { createBuiltinRegistry, createOnlineRegistry } from './tools';
+import { createBuiltinRegistry, createOnlineRegistry, selfKillGuard } from './tools';
 
 const ctx = {
   workspacePath: '/ws',
@@ -406,5 +406,87 @@ describe('shell_exec：主进程退出但后台子进程占着输出管道', () 
     const j = JSON.parse(r.content) as { output_still_open?: boolean; note?: string };
     expect(j.output_still_open).toBeUndefined();
     expect(j.note).toBeUndefined();
+  });
+});
+
+describe('自伤护栏：别把 RemindAI 自己的 webview 杀了', () => {
+  // 真实事故 2026-12-21 12:51：
+  //   Get-Process -Name grandeur_webview,grandeur_hello,msedgewebview2 | Stop-Process -Force
+  // msedgewebview2 是所有 WebView2 应用共用的进程名 —— RemindAI 的界面就在里面，
+  // 这一杀直接把窗口干掉（黑屏）、正在跑的任务当场断。
+  const accidentCmd =
+    'Get-Process -Name grandeur_webview,grandeur_hello,msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force';
+
+  it('按名字杀 msedgewebview2 → 直接拒绝（连 exec 都不发）', async () => {
+    let ran = false;
+    execImpl = () => {
+      ran = true;
+      return { exit_code: 0, stdout: '', stderr: '' };
+    };
+    const r = await createBuiltinRegistry().execute('shell_exec', { command: accidentCmd }, ctx);
+    expect(r.ok).toBe(false);
+    const j = JSON.parse(r.content) as { error: string; message: string };
+    expect(j.error).toBe('SELF_KILL_BLOCKED');
+    expect(j.message).toContain('msedgewebview2');
+    expect(j.message).toContain('PID');
+    expect(ran).toBe(false); // 命令压根没跑
+  });
+
+  it('taskkill /IM msedgewebview2.exe 也拦', async () => {
+    execImpl = () => ({ exit_code: 0, stdout: '', stderr: '' });
+    const r = await createBuiltinRegistry().execute(
+      'shell_exec',
+      { command: 'taskkill /F /IM msedgewebview2.exe' },
+      ctx,
+    );
+    expect(r.ok).toBe(false);
+    expect(JSON.parse(r.content).error).toBe('SELF_KILL_BLOCKED');
+  });
+
+  it('run_python 的源码里杀 msedgewebview2 也拦（参数统一过护栏）', async () => {
+    const r = await createBuiltinRegistry().execute(
+      'run_python',
+      { code: 'import os\nos.system("taskkill /F /IM msedgewebview2.exe")' },
+      ctx,
+    );
+    expect(r.ok).toBe(false);
+    expect(JSON.parse(r.content).error).toBe('SELF_KILL_BLOCKED');
+  });
+
+  it('只杀自己的进程（grandeur_webview）不受影响', async () => {
+    execImpl = () => ({ exit_code: 0, stdout: 'killed', stderr: '' });
+    const r = await createBuiltinRegistry().execute(
+      'shell_exec',
+      { command: 'Get-Process grandeur_webview | Stop-Process -Force' },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it('只是提到 msedgewebview2（不带杀动词）不拦', async () => {
+    execImpl = () => ({ exit_code: 0, stdout: '', stderr: '' });
+    const r = await createBuiltinRegistry().execute(
+      'shell_exec',
+      { command: 'Get-Process msedgewebview2 | Select-Object Id' },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it('路径里带 RemindAI 字样不误伤（只认 remindai.exe）', async () => {
+    execImpl = () => ({ exit_code: 0, stdout: '', stderr: '' });
+    const r = await createBuiltinRegistry().execute(
+      'shell_exec',
+      { command: 'cd "C:\\Users\\25654\\Desktop\\RemindAI V2.0"; Get-Process foo | Stop-Process' },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it('selfKillGuard：进程名和杀动词要同时出现', () => {
+    expect(selfKillGuard('Get-Process msedgewebview2 | Stop-Process')).toBeTruthy();
+    expect(selfKillGuard('Get-Process msedgewebview2')).toBeNull();
+    expect(selfKillGuard('Stop-Process -Name other')).toBeNull();
+    expect(selfKillGuard('')).toBeNull();
   });
 });

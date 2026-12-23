@@ -55,12 +55,14 @@ impl AppDb {
         let conn = self.0.lock_pub()?;
 
         // 用同一条 SQL 覆盖各种组合，避免拼字符串导致注入风险。
-        // created_at 是 "YYYY-MM-DD HH:MM:SS"，按天过滤就是前缀匹配。
+        // created_at 存的是 UTC（now_iso）；「哪一天」按**本地时间**算 ——
+        // 与日志页的日期标签（log_days）口径一致，否则东八区凌晨的日志会被
+        // 算到前一天头上。
         let mut stmt = conn.prepare(
             "SELECT id, level, scope, message, created_at FROM logs
              WHERE (?1 IS NULL OR level = ?1)
                AND (?2 IS NULL OR message LIKE '%' || ?2 || '%')
-               AND (?3 IS NULL OR created_at LIKE ?3 || '%')
+               AND (?3 IS NULL OR date(created_at, 'localtime') = ?3)
              ORDER BY id DESC LIMIT ?4",
         )?;
 
@@ -84,7 +86,7 @@ impl AppDb {
     pub fn log_days(&self) -> Result<Vec<LogDay>, DbError> {
         let conn = self.0.lock_pub()?;
         let mut stmt = conn.prepare(
-            "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n
+            "SELECT date(created_at, 'localtime') AS day, COUNT(*) AS n
              FROM logs GROUP BY day ORDER BY day DESC",
         )?;
         let rows = stmt.query_map([], |r| {

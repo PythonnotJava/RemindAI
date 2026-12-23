@@ -161,7 +161,17 @@ export function BudgetBar({ state, stopped, onResume }: BudgetBarProps) {
       {stopped && onResume && (
         <div className="budget-resume">
           <span>{t('budget.exhausted')}</span>
-          <button className="primary" onClick={onResume}>
+          {/* 「继续」的 tooltip：用尽前已经做了什么（多少轮 / 多少次工具 / 多少 token / 多久） */}
+          <button
+            className="primary"
+            onClick={onResume}
+            title={t('budget.exhaustedSummary', {
+              turns: state.used.turns,
+              tools: state.used.toolCalls,
+              tokens: fmtTokens(state.used.tokens),
+              time: fmtDuration(state.used.durationMs),
+            })}
+          >
             {t('budget.continue')}
           </button>
         </div>

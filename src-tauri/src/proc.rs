@@ -34,9 +34,25 @@ pub struct ExecOut {
 /// 头尾保留的收集器：内存占用与输出总量无关。
 #[derive(Default)]
 struct HeadTail {
-    head: String,
+    head: Vec<u8>,
     tail: Vec<u8>,
     total: usize,
+}
+
+/// 子进程输出的解码。
+///
+/// Windows 上 PowerShell / cmd / 很多原生命令按控制台代码页（中文系统是 GBK / CP936）
+/// 输出，不是 UTF-8。以前一律 `from_utf8_lossy` → 中文全变 `�ַ���ȱ����ֹ��`：
+/// 报错原文没法看，喂给模型也没法用。
+/// 所以先按 UTF-8 试，不合法就按 GBK 解。
+pub fn decode_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let (cow, _, _) = encoding_rs::GBK.decode(bytes);
+            cow.into_owned()
+        }
+    }
 }
 
 impl HeadTail {
@@ -49,7 +65,7 @@ impl HeadTail {
         if self.head.len() < HEAD_BYTES {
             let need = HEAD_BYTES - self.head.len();
             let take = need.min(rest.len());
-            self.head.push_str(&String::from_utf8_lossy(&rest[..take]));
+            self.head.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
         }
         if !rest.is_empty() {
@@ -62,14 +78,19 @@ impl HeadTail {
     }
 
     fn finish(self) -> String {
-        let tail = String::from_utf8_lossy(&self.tail).to_string();
         if self.total <= self.head.len() + self.tail.len() {
-            let mut s = self.head;
-            s.push_str(&tail);
-            return s;
+            // 没有省略段：拼成一条再解码（分开解会把边界上的多字节字符截断）
+            let mut all = self.head;
+            all.extend_from_slice(&self.tail);
+            return decode_output(&all);
         }
         let omitted = self.total - self.head.len() - self.tail.len();
-        format!("{}{}{}", self.head, tail_marker(omitted), tail)
+        format!(
+            "{}{}{}",
+            decode_output(&self.head),
+            tail_marker(omitted),
+            decode_output(&self.tail)
+        )
     }
 }
 
@@ -460,6 +481,19 @@ mod exec_tests {
         assert!(s.contains("省略 100 字节"), "应标出省略 100 字节");
         // 头 + 标记 + 尾 = 16000 + ~20 + 24000
         assert!(s.len() < big.len());
+    }
+
+    /// 中文 Windows 的 PowerShell/原生命令按 GBK 输出 —— 以前 from_utf8_lossy 解成乱码。
+    #[test]
+    fn gbk_输出能解成中文而不是乱码() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("字符串缺少终止符：\"");
+        assert_eq!(decode_output(&gbk), "字符串缺少终止符：\"");
+        // 本来就是 UTF-8 的输出照旧
+        assert_eq!(decode_output("中文 utf8".as_bytes()), "中文 utf8");
+        // 经 HeadTail 走一遍也要对
+        let mut h = HeadTail::default();
+        h.push(&gbk);
+        assert_eq!(h.finish(), "字符串缺少终止符：\"");
     }
 
 }

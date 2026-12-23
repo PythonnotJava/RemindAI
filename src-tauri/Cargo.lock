@@ -3408,6 +3408,7 @@ dependencies = [
  "base64 0.22.1",
  "bytemuck",
  "calamine",
+ "encoding_rs",
  "if-addrs",
  "image 0.25.10",
  "pdf-extract",

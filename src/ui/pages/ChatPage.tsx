@@ -10,7 +10,12 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { useApp } from '@/state/store';
 import { WorkspacePanel } from '@/ui/components/WorkspacePanel';
-import { MessageList } from '@/ui/components/MessageList';
+import {
+  MessageList,
+  foldableTurnKeys,
+  loadFoldedTurns,
+  saveFoldedTurns,
+} from '@/ui/components/MessageList';
 import { BudgetBar } from '@/ui/components/BudgetBar';
 import { ThinkingBar } from '@/ui/components/ThinkingBar';
 import {
@@ -25,8 +30,10 @@ import {
   estimateMessagesTokens,
   estimateText,
   summarizeWithModel,
+  summarizeTextWithModel,
   type CompactResult,
 } from '@/agent/context';
+import { renderBranchTranscript } from '@/agent/branch';
 import {
   decideContinuation,
 } from '@/agent/continuation';
@@ -87,6 +94,10 @@ import {
   Paperclip,
   ChevronDown,
   ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  GitBranch,
+  Loader2,
   Camera,
   X,
   Maximize2,
@@ -115,6 +126,16 @@ const INSERT_MARKER = '【任务进行中的补充，照此调整，不要重头
  * 所以不暴露到界面上 —— 用户只需要「它自己会继续」这件事。
  */
 const MAX_AUTO_ROUNDS = 25;
+
+/**
+ * 无人值守模式下，预算用尽后连续自动继续的最多次数（保险）。
+ *
+ * 「无人值守模式」= 预算用尽不用人点「继续」，自动开下一轮接着跑。
+ * 每一轮 run 的预算都是重新计的（100M 硬顶），所以理论上可以无限续 ——
+ * 这里给它上一道闸：连着自动继续 10 次（≈ 10 亿 token）就停下，
+ * 让人看一眼进度再决定。手动发消息 / 正常收尾都会把计数清零。
+ */
+const MAX_BUDGET_AUTO_CONTINUES = 10;
 
 /**
  * 从本轮工具调用里摘出「产出的文件」。
@@ -181,6 +202,7 @@ export function ChatPage() {
   const insertMessageBeforeIn = useApp((s) => s.insertMessageBeforeIn);
   const updateLastAssistantIn = useApp((s) => s.updateLastAssistantIn);
   const createSession = useApp((s) => s.createSession);
+  const createBranch = useApp((s) => s.createBranch);
   /** 正在流式输出的会话（全局只有一个"当前视图"，但运行可以并行） */
   const streamSidRef = useRef<string>('');
 
@@ -243,6 +265,107 @@ export function ChatPage() {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [inputExpanded, setInputExpanded] = useState(false);
   const [shooting, setShooting] = useState(false);
+  /** 正在为「另起分支」生成上下文摘要 */
+  const [branchBusy, setBranchBusy] = useState(false);
+  /**
+   * 对话折叠（按轮）：已折叠的轮（根用户消息 id）。
+   *
+   * 放在页面层而不是 MessageList 里 —— 顶栏（「导出长截图」旁边）的
+   * 「全部折叠 / 全部展开」和列表里单轮「折叠本轮」改的是同一份状态。
+   * 持久化到 localStorage，刷新 / 重启后还在。
+   */
+  const [foldedTurns, setFoldedTurns] = useState<Set<string>>(() => loadFoldedTurns());
+  const updateFoldedTurns = (fn: (prev: Set<string>) => void) => {
+    setFoldedTurns((prev) => {
+      const next = new Set(prev);
+      fn(next);
+      saveFoldedTurns(next);
+      return next;
+    });
+  };
+  const toggleTurnFold = (key: string) =>
+    updateFoldedTurns((next) => {
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+    });
+  /** 全部折叠：当前会话整段消息里能折的轮（不只当前这一页，加载更早露出来的也已折好） */
+  const foldAllTurns = () => {
+    const keys = foldableTurnKeys(messages);
+    updateFoldedTurns((next) => {
+      for (const key of keys) next.add(key);
+    });
+  };
+  /** 全部展开：当前会话所有根用户消息全部放开 */
+  const unfoldAllTurns = () =>
+    updateFoldedTurns((next) => {
+      for (const m of messages) {
+        if (m.role === 'user' && !m.inserted) next.delete(m.id);
+      }
+    });
+
+  /**
+   * 另起分支：先把当前对话整段压成「上下文摘要」（模型调用，几秒~几十秒），
+   * 再开一个继承这份摘要、但自己没有历史消息的新会话 —— 分支。
+   *
+   * 分支命名「分支 n」、不可删除；父对话删掉时分支一起删（见 store.deleteSession）。
+   * 摘要不放进消息列表，发请求时作为开头 system 注入（见 send 里的 inheritedSummary）。
+   */
+  const startBranch = useCallback(() => {
+    if (!session || !activeCard || messages.length === 0 || branchBusy) return;
+    setConfirmAsk({
+      title: t('chat.branchConfirmTitle'),
+      desc: t('chat.branchConfirmBody', { n: messages.length }),
+      confirmLabel: t('chat.branch'),
+      onConfirm: () => {
+        void (async () => {
+          setBranchBusy(true);
+          try {
+            const fidelity = settings.compactionFidelity ?? 'balanced';
+            const transcript = renderBranchTranscript(messages);
+            if (!transcript.trim()) {
+              toast('error', t('chat.branchEmpty'));
+              return;
+            }
+            const summary = await summarizeTextWithModel(
+              {
+                protocol: activeCard.protocol,
+                baseUrl: activeCard.baseUrl,
+                apiKey: activeCard.apiKey,
+                modelId: activeCard.modelId,
+              },
+              transcript,
+              fidelity,
+            );
+            const header =
+              `[分支继承的上下文摘要 · 来自「${session.title}」· 压缩 ${messages.length} 条消息]`;
+            const id = await createBranch(session.id, `${header}\n${summary}`);
+            if (id) {
+              logInfo('agent', `另起分支：${session.title} → 分支（继承摘要 ${summary.length} 字）`);
+              toast('success', t('chat.branchCreated'));
+            }
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            logError('agent', `另起分支失败：${msg}`);
+            toast('error', t('chat.branchFailed', { msg }));
+          } finally {
+            setBranchBusy(false);
+          }
+        })();
+      },
+    });
+  // 注意：session / activeCard 要到下面才声明（它们在 store 选择器之后、useMemo 里）。
+  // 这个回调只在点击时执行，闭包拿到的就是当次渲染的最新值；依赖数组里不提它们，
+  // 避免「used before declaration」，也避免把整个函数提前。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    messages,
+    branchBusy,
+    settings.compactionFidelity,
+    createBranch,
+    toast,
+    t,
+  ]);
+
   /** 本次会话内被「始终允许」的工具，不再逐次询问 */
   // 「始终允许」持久化：以前是页面 state，刷新就丢 → 每次开应用都得重新点一遍。
   const [alwaysAllow, setAlwaysAllow] = useState<Set<string>>(
@@ -263,6 +386,19 @@ export function ChatPage() {
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   /** SKILL.md 查看器 */
   const [skillPreview, setSkillPreview] = useState<{ name: string; body: string } | null>(null);
+  /**
+   * 应用内确认弹窗。
+   *
+   * 不用 window.confirm：那是 WebView 的原生对话框，什么时候返回、会不会阻塞
+   * 都由宿主控；这里必须是「先等用户点确定，才执行 onConfirm」的可靠顺序。
+   */
+  const [confirmAsk, setConfirmAsk] = useState<{
+    title: string;
+    /** 可选：标题下方的说明正文 */
+    desc?: string;
+    confirmLabel?: string;
+    onConfirm: () => void;
+  } | null>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const [budget, setBudget] = useState<Extract<AgentEvent, { type: 'budget' }> | null>(null);
 
@@ -366,6 +502,12 @@ export function ChatPage() {
    */
   const insertedIdsRef = useRef<Record<string, string[]>>({});
 
+  /**
+   * 「预算用尽后自动继续」的连续次数（按会话）。
+   * 用户手动发消息就清零；连着到 MAX_BUDGET_AUTO_CONTINUES 就停下等人。
+   */
+  const budgetAutoContinueRef = useRef<Record<string, number>>({});
+
   // 压缩备忘：哪些消息已经并进摘要、摘要正文是什么。
   //
   // 为什么需要：每次发送都从完整 UI 历史重建 wire，
@@ -437,6 +579,10 @@ export function ChatPage() {
         '- 先理解再动手。不清楚需求时先问，不要猜测。',
         '- 完成任务后简要汇报你做了什么，不要罗列工具调用流水账。',
         '- 如果任务已经完成，直接说明结论，不要再调用工具。',
+        '- 清理自己的测试进程时别把自己（RemindAI）杀掉：不要按名字结束 msedgewebview2 ——',
+        '  RemindAI 的窗口就跑在它里面（也是所有 WebView2 应用共用的进程名），杀了 = 窗口黑屏 + 任务当场断，',
+        '  工具也会直接拒绝这种命令。按 PID 杀：Get-Process -Id <pid> | Stop-Process -Force',
+        '  （PID 从 shell_exec_background 的返回或 process_list 拿）。',
         '',
         '关于并行调研：当任务需要同时理解多个文件/模块，或可以拆成几个互不依赖的',
         '独立调查时，用 spawn_subagents 派生只读子 Agent 并行处理，比你自己一个个读更快。',
@@ -755,7 +901,7 @@ export function ChatPage() {
   const send = useCallback(
     async (
       overrideText?: string,
-      opts?: { continueFrom?: string; continueError?: string },
+      opts?: { continueFrom?: string; continueError?: string; auto?: boolean },
     ) => {
     const continuing = Boolean(opts?.continueFrom);
     let text = (overrideText ?? input).trim();
@@ -809,6 +955,9 @@ export function ChatPage() {
     }
     if (!sid) return;
     streamSidRef.current = sid;
+    // 用户自己发起的消息 → 「预算用尽后自动继续」的连续计数清零
+    // （auto=true 是我们自己为了无人值守续的，不算用户动手）
+    if (!continuing && !opts?.auto) budgetAutoContinueRef.current[sid] = 0;
 
     // 「继续」模式不产生用户消息：历史原样保留，别再凭空多出一句话
     const userMsg: Message | null = continuing
@@ -1198,6 +1347,16 @@ export function ChatPage() {
       wire = [...wire, { role: 'user', content: buildContinuePrompt(opts?.continueError) }];
     }
 
+    // 分支会话：把从父对话继承来的上下文摘要作为开头 system 消息注入。
+    // 它不在 messages 里（界面不会把它当一条回答显示），但每次发请求都会带上；
+    // loop 压缩时 leading system 会被原样保留，不会丢。
+    const inheritedSummary = useApp
+      .getState()
+      .sessions.find((s) => s.id === sid)?.inheritedSummary;
+    if (inheritedSummary) {
+      wire = [{ role: 'system', content: inheritedSummary }, ...wire];
+    }
+
     // ───── 自动召回：把相关记忆与知识库片段注入这一轮 ─────
     // 放在 system 消息里而不是伪造 user 消息，避免模型把召回内容当用户说的话。
     // 召回同样不再要求嵌入模型：没配就退化成关键词匹配（Rust 侧会标 source=keyword）
@@ -1230,6 +1389,8 @@ export function ChatPage() {
     let lastRunHadToolCalls = false;
     // 循环最后给的 stopReason（'completed' = 模型自己收尾了），用来决定要不要打「任务完成」标记
     let doneReason: StopReason | null = null;
+    // 这次 run 是不是「撞预算」停的（轮次 / 工具 / token / 时长任一）
+    let budgetStoppedNow = false;
 
     try {
       lastRunHadToolCalls = false;
@@ -1395,7 +1556,9 @@ export function ChatPage() {
               error: {
                 kind: info.kind,
                 message: t(`chat.err.${info.kind}`),
-                hint: [info.detail, t(`chat.errHint.${info.kind}`)].filter(Boolean).join('\n'),
+                hint: t(`chat.errHint.${info.kind}`),
+                // 原始报错单独放一个字段：卡片里默认折叠，点开才看
+                detail: info.detail || ev.message,
                 at: new Date().toISOString(),
               },
             });
@@ -1405,12 +1568,12 @@ export function ChatPage() {
           case 'done':
             // 预算是「用完即停」，要让用户看到还能继续
             doneReason = ev.reason;
-            setBudgetStopped(
+            budgetStoppedNow =
               ev.reason === 'max_turns' ||
-                ev.reason === 'max_tool_calls' ||
-                ev.reason === 'token_budget' ||
-                ev.reason === 'time_budget',
-            );
+              ev.reason === 'max_tool_calls' ||
+              ev.reason === 'token_budget' ||
+              ev.reason === 'time_budget';
+            setBudgetStopped(budgetStoppedNow);
             break;
           default:
             break;
@@ -1427,7 +1590,8 @@ export function ChatPage() {
         error: {
           kind: info.kind,
           message: t(`chat.err.${info.kind}`),
-          hint: [info.detail, t(`chat.errHint.${info.kind}`)].filter(Boolean).join('\n'),
+          hint: t(`chat.errHint.${info.kind}`),
+          detail: info.detail || msg,
           at: new Date().toISOString(),
         },
       });
@@ -1459,6 +1623,31 @@ export function ChatPage() {
         // 全部被 loop 消费掉了，id 账本清空
         delete insertedIdsRef.current[sid];
       }
+      // ── 预算用尽之后 ──
+      // 无人值守模式（默认开）：不等人，自动接着跑一轮（等同替你点一下「继续」）；
+      // 关掉它就停在这儿，等用户点 BudgetBar 上的「继续」——那个按钮的 tooltip
+      // 写着「用尽前已经做了什么」（多少轮 / 多少次工具 / 多少 token / 多久）。
+      if (budgetStoppedNow && !controller.signal.aborted && leftover.length === 0) {
+        // 从 store 拿最新的设置（send 的 useCallback 闭包里的 settings 可能是旧的）
+        const unattended = useApp.getState().settings.unattendedMode !== false;
+        if (!unattended) {
+          logInfo('agent', '预算用尽 → 无人值守模式关着，停下等用户点「继续」');
+        } else {
+          const n = (budgetAutoContinueRef.current[sid] ?? 0) + 1;
+          budgetAutoContinueRef.current[sid] = n;
+          if (n <= MAX_BUDGET_AUTO_CONTINUES) {
+            logInfo('agent', `预算用尽 → 无人值守模式自动继续（第 ${n} 次）`);
+            toast('info', t('chat.budgetAutoContinue', { n }));
+            window.setTimeout(() => void send(t('budget.continuePrompt'), { auto: true }), 160);
+          } else {
+            logInfo(
+              'agent',
+              `预算用尽 → 已连续自动继续 ${MAX_BUDGET_AUTO_CONTINUES} 次，停下等用户看一眼`,
+            );
+            toast('info', t('chat.budgetAutoContinueLimit', { n: MAX_BUDGET_AUTO_CONTINUES }));
+          }
+        }
+      }
       delete runningAssistantRef.current[sid];
 
       setRun(sid, { running: false, text: '', reasoning: '', toolCalls: [] });
@@ -1473,10 +1662,11 @@ export function ChatPage() {
         ...(controller.signal.aborted ? { interrupted: true } : {}),
         // 「任务完成」的记号：模型自己收尾（不是撞预算、报错、被中断），
         // 而且这轮真的调过工具 —— 纯闲聊回一句不该挂个 🎉。
+        // completedAt 是结束时间点（界面显示在 🎉 标记后面）。
         ...(doneReason === 'completed' &&
         !controller.signal.aborted &&
         pendingToolCards.length > 0
-          ? { completed: true }
+          ? { completed: true, completedAt: new Date().toISOString() }
           : {}),
         producedFiles: collectProducedFiles(pendingToolCards),
         toolCalls: pendingToolCards.length
@@ -1697,6 +1887,33 @@ export function ChatPage() {
       <div className="chat">
         <header className="chat-head">
           <span className="title">{session?.title ?? t('chat.noSessionTitle')}</span>
+          {/* 分支必须一眼看出是「某对话的分支」：分支标签 + 点一下回到父对话 */}
+          {session?.parentId && (
+            <span className="branch-tag" title={t('chat.branchTagHint')}>
+              <GitBranch size={11} />
+              <span>{session.title}</span>
+              <span className="branch-tag-from">
+                {t('chat.branchFrom', {
+                  parent:
+                    sessions.find((s) => s.id === session.parentId)?.title ??
+                    t('chat.branchParentGone'),
+                })}
+              </span>
+              <button
+                type="button"
+                className="branch-tag-go"
+                onClick={() =>
+                  void useApp
+                    .getState()
+                    .selectSession(session.parentId!)
+                    .catch(() => undefined)
+                }
+                title={t('chat.branchGoParent')}
+              >
+                <CornerDownRight size={11} />
+              </button>
+            </span>
+          )}
           {modelCards.length > 0 && activeSessionId ? (
           <select
             className="model-switch"
@@ -1718,8 +1935,7 @@ export function ChatPage() {
           <button
             className="ghost"
             onClick={() => {
-              if (!window.confirm(t('chat.confirmClear'))) return;
-              clearSession();
+              setConfirmAsk({ title: t('chat.confirmClear'), onConfirm: clearSession });
             }}
             title={t('chat.clearChat')}
           >
@@ -1767,6 +1983,35 @@ export function ChatPage() {
               </button>
             </>
           )}
+          {foldableTurnKeys(messages).length > 0 && (
+            <>
+              <button
+                className="ghost"
+                title={t('chat.foldAll')}
+                onClick={foldAllTurns}
+              >
+                <ChevronsDownUp size={14} />
+              </button>
+              <button
+                className="ghost"
+                title={t('chat.unfoldAll')}
+                onClick={unfoldAllTurns}
+              >
+                <ChevronsUpDown size={14} />
+              </button>
+            </>
+          )}
+          {/* 顶栏最后一个：在某对话上另起一个继承上下文摘要的分支 */}
+          {session && messages.length > 0 && (
+            <button
+              className="ghost"
+              title={branchBusy ? t('chat.branchBusy') : t('chat.branch')}
+              onClick={startBranch}
+              disabled={branchBusy || !activeCard}
+            >
+              {branchBusy ? <Loader2 size={14} className="spin" /> : <GitBranch size={14} />}
+            </button>
+          )}
 
         </header>
 
@@ -1786,6 +2031,8 @@ export function ChatPage() {
             <div className="chat-body">
               <MessageList
                 containerRef={messagesRef}
+                foldedTurns={foldedTurns}
+                onToggleFold={toggleTurnFold}
               messages={messages}
               streamingText={streamingText}
               streamingReasoning={streamingReasoning}
@@ -1808,7 +2055,11 @@ export function ChatPage() {
                 updateMessage(id, { content: text });
               }}
               onDelete={(id) => {
-                if (window.confirm(t('chat.confirmDeleteMsg'))) deleteMessage(id);
+                setConfirmAsk({
+                  title: t('chat.confirmDeleteMsg'),
+                  confirmLabel: t('common.delete'),
+                  onConfirm: () => deleteMessage(id),
+                });
               }}
               onExportOne={(m) => {
                 const blob = new Blob([m.content], { type: 'text/markdown;charset=utf-8' });
@@ -2286,9 +2537,11 @@ export function ChatPage() {
                               className="ghost danger"
                               title={t('chat.uninstallSkill')}
                               onClick={() => {
-                                if (!window.confirm(t('chat.confirmUninstall', { name: sk.name })))
-                                  return;
-                                void removeSkill(sk.name);
+                                setConfirmAsk({
+                                  title: t('chat.confirmUninstall', { name: sk.name }),
+                                  confirmLabel: t('chat.uninstallSkill'),
+                                  onConfirm: () => void removeSkill(sk.name),
+                                });
                               }}
                             >
                               <Trash2 size={11} />
@@ -2341,6 +2594,28 @@ export function ChatPage() {
             <pre className="skill-body">{skillPreview.body || t('chat.skillBodyEmpty')}</pre>
             <div className="modal-actions">
               <button onClick={() => setSkillPreview(null)}>{t('common.close')}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {confirmAsk && (
+        <div className="modal-mask" onClick={() => setConfirmAsk(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3>{confirmAsk.title}</h3>
+            {confirmAsk.desc && <div className="modal-desc">{confirmAsk.desc}</div>}
+            <div className="modal-actions">
+              <button onClick={() => setConfirmAsk(null)}>{t('common.cancel')}</button>
+              <button
+                className="danger"
+                onClick={() => {
+                  // 先关掉弹窗，再执行 —— 用户点了「确定」才删
+                  const go = confirmAsk.onConfirm;
+                  setConfirmAsk(null);
+                  go();
+                }}
+              >
+                {confirmAsk.confirmLabel ?? t('common.confirm')}
+              </button>
             </div>
           </div>
         </div>

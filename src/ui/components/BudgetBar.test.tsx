@@ -52,3 +52,28 @@ describe('预算条上的缓存命中率', () => {
     expect(out).not.toContain('缓存');
   });
 });
+
+describe('预算用尽时「继续」按钮的 tooltip', () => {
+  it('写着用尽前已经做了什么：轮次 / 工具调用 / token / 用时', () => {
+    const out = renderToStaticMarkup(
+      createElement(BudgetBar, {
+        state: budget({ turns: 189, toolCalls: 206, tokens: 100_223_319, durationMs: 1_886_000 }),
+        stopped: true,
+        onResume: () => undefined,
+      }),
+    );
+    expect(out).toContain('预算已用尽');
+    expect(out).toContain('继续');
+    // tooltip 在按钮的 title 上
+    expect(out).toMatch(/<button[^>]*title="[^"]*用尽前/);
+    expect(out).toContain('189 轮');
+    expect(out).toContain('206 次工具调用');
+    expect(out).toContain('100.22M tok');
+    expect(out).toContain('31m26s');
+  });
+
+  it('没到预算（stopped 未置位）就没有这个按钮', () => {
+    const out = html(budget({}));
+    expect(out).not.toContain('预算已用尽');
+  });
+});

@@ -150,12 +150,13 @@ select:focus {
 }
 
 /* 应用标志：用 V1 的原版 logo（粉色章鱼），
-   和任务栏、系统托盘、桌面快捷方式保持同一个形象 */
+   和任务栏、系统托盘、桌面快捷方式保持同一个形象。
+   透明底版 logo：不再垫白底圆角方块（深色主题下白底很扎眼） */
 .nav-logo {
   width: 38px;
   height: 38px;
   border-radius: 10px;
-  background: #fff;
+  background: transparent;
   display: grid;
   place-items: center;
   margin-bottom: 10px;
@@ -168,7 +169,7 @@ select:focus {
   width: 100%;
   height: 100%;
   object-fit: contain;
-  /* logo 原图四周有细微留白，稍微放大让它填满圆角方块 */
+  /* logo 四周有细微透明留白，稍微放大让它填满这块方框 */
   transform: scale(1.06);
   display: block;
 }
@@ -294,6 +295,34 @@ select:focus {
   white-space: nowrap;
 }
 
+/* 分支行：缩进在父对话下面，左侧一条「树杈」线 + GitBranch 图标区分（只读、不可删除） */
+.session-row.branch {
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-radius: 0 6px 6px 0;
+  position: relative;
+}
+.session-row.branch::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 50%;
+  width: 6px;
+  height: 1px;
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.session-row.branch .title.branch-title {
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.session-row.branch.active .title.branch-title {
+  color: var(--text);
+}
+.session-row.branch .session-dot {
+  color: color-mix(in srgb, var(--accent) 70%, var(--text-faint));
+}
+
 .row-actions {
   display: none;
   gap: 2px;
@@ -344,6 +373,40 @@ select:focus {
   white-space: nowrap;
 }
 
+/* 分支标识：顶栏标题旁的「分支 n · 来自「父对话」」标签（可点回父对话） */
+.branch-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.branch-tag-from {
+  color: var(--text-dim);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.branch-tag-go {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.branch-tag-go:hover {
+  color: var(--accent);
+}
+
 .badge {
   font-size: 11px;
   padding: 2px 8px;
@@ -385,6 +448,56 @@ select:focus {
   margin-bottom: 5px;
   font-weight: 600;
 }
+
+/* 对话折叠：根用户消息抬头右端的「折叠本轮 / 展开本轮」小开关 */
+.msg-fold-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  padding: 1px 6px 1px 4px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  line-height: 1.5;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.msg-fold-btn:hover {
+  color: var(--text-dim);
+  border-color: var(--border);
+  background: var(--bg-elev);
+}
+
+/* 折叠后的这一轮：只留根用户消息 + 这一行汇总（点它展开） */
+.msg-fold-summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  max-width: calc(100% - 48px);
+  margin: -10px 24px 18px;
+  padding: 5px 12px 5px 8px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.msg-fold-summary:hover {
+  color: var(--text-dim);
+  border-color: var(--accent);
+}
+
 .msg.user .msg-body {
   background: var(--bg-elev2);
   border: 1px solid var(--border);
@@ -2897,6 +3010,13 @@ html.theme-switching body {
   gap: 6px;
 }
 
+.msg-sent-time {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
+  white-space: nowrap;
+}
+
 .msg-avatar {
   width: 20px;
   height: 20px;
@@ -4876,6 +4996,35 @@ html.theme-switching body {
   white-space: pre-wrap;
   word-break: break-word;
 }
+/* 报错原文：默认折叠在卡片里，点开才看 */
+.msg-error-detail {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.msg-error-detail > summary {
+  cursor: pointer;
+  user-select: none;
+  width: fit-content;
+}
+.msg-error-detail > summary:hover {
+  color: var(--text);
+}
+.msg-error-detail > pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
 .msg-error-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .msg-error-actions .ghost {
   display: inline-flex;
@@ -4899,6 +5048,16 @@ html.theme-switching body {
   font-size: 12px;
   line-height: 1.5;
   user-select: none;
+}
+
+.msg-done-sep {
+  opacity: 0.55;
+}
+
+/* 结束时间点：挂在「🎉 任务完成」后面，和徽标同色、小一号 */
+.msg-done .msg-sent-time {
+  font-size: 11px;
+  opacity: 0.8;
 }
 
 /* 工具失败：把原因摆出来 */

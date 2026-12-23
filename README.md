@@ -26,7 +26,7 @@ RemindAI V2采用rust+Tauri2.0实现，兼具性能和速度（**启动内存占
 
 我们目前仍仅提供Windows测试的编译版本，其他系统请根据依赖自行测试编译。对于软件本地完整依赖（包含Herness工具依赖）请阅读[dependencies.txt](dependencies.txt)。
 
-快速上手请查阅[how_to_work.md](how_to_work.md)即可。
+快速上手请查阅[how_to_work.md](how_to_work.md)即可。版本变化请阅读[CHANGELOG.md](CHANGELOG.md)。
 
 ## 软件绑定技术库或者软件说明（按随机顺序）
 

@@ -12,6 +12,58 @@ import { createAdbTools } from './adb_tools';
 /** 需要用户确认的工具（manual 模式下会弹确认） */
 const WRITE_TOOLS = new Set(['fs_write', 'fs_delete', 'shell_exec', 'shell_exec_background']);
 
+/**
+ * 「别把自己杀了」护栏。
+ *
+ * 真实事故（2026-12-21 12:51）：Agent 清理 Grandeur 的测试进程时跑了
+ *   Get-Process -Name grandeur_webview,grandeur_hello,msedgewebview2 | Stop-Process -Force
+ * 「msedgewebview2」是**所有 WebView2 应用**的通用进程名 —— RemindAI 自己的界面
+ * 就跑在它里面。这一杀把 RemindAI 的 webview 一起带走了：窗口黑屏，正在跑的任务当场断。
+ *
+ * 规则：工具参数（命令 / 脚本源码）里出现本应用依赖的进程名 + 结束进程的动词 → 直接拒，
+ * 并告诉它按 PID 杀（PID 从 shell_exec_background / process_list 拿）。
+ */
+const SELF_PROCESS_NAMES = ['msedgewebview2', 'remindai.exe'];
+const KILL_VERB_RE = /stop-process|taskkill|\bkill(all)?\b|pkill|terminateprocess|\bkill\s*\(/i;
+/** 哪些工具会「真去执行」：只有它们过护栏（写文档里引用这句话不该被拦） */
+const SELF_KILL_GUARDED_TOOLS = new Set([
+  'shell_exec',
+  'shell_exec_background',
+  'run_compact',
+  'run_parallel',
+  'run_python',
+  'run_js',
+]);
+
+/** 返回拒绝理由；没问题返回 null */
+export function selfKillGuard(text: string): string | null {
+  const s = String(text ?? '');
+  const low = s.toLowerCase();
+  const hit = SELF_PROCESS_NAMES.filter((n) => low.includes(n));
+  if (hit.length === 0) return null;
+  if (!KILL_VERB_RE.test(s)) return null;
+  return (
+    `拒绝执行：这条命令要结束 ${hit.join(' / ')}，而 RemindAI 自己的界面就跑在 msedgewebview2 里 —— ` +
+    `杀它等于把 RemindAI 的窗口一起杀掉（黑屏 + 当前任务当场断）。` +
+    `要清自己的测试进程，请按 PID 杀：Get-Process -Id <pid> | Stop-Process -Force` +
+    `（PID 从 shell_exec_background 的返回或 process_list 里拿），进程名单里别写 msedgewebview2。`
+  );
+}
+
+/** 把工具参数里的字符串全抠出来过一遍自伤护栏（commands 数组 / code 都能扫到） */
+function selfKillGuardInArgs(args: unknown): string | null {
+  const texts: string[] = [];
+  const walk = (v: unknown): void => {
+    if (typeof v === 'string') texts.push(v);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === 'object') {
+      Object.values(v as Record<string, unknown>).forEach(walk);
+    }
+  };
+  walk(args);
+  return selfKillGuard(texts.join('\n'));
+}
+
 export class ToolRegistry {
   private plugins = new Map<string, ToolPlugin>();
 
@@ -56,6 +108,16 @@ export class ToolRegistry {
       };
     }
     try {
+      // 自伤护栏：任何工具的参数里出现「杀 msedgewebview2 / RemindAI.exe」的命令 → 直接拒
+      if (SELF_KILL_GUARDED_TOOLS.has(name)) {
+        const blocked = selfKillGuardInArgs(args);
+        if (blocked) {
+          return {
+            ok: false,
+            content: JSON.stringify({ error: 'SELF_KILL_BLOCKED', message: blocked }),
+          };
+        }
+      }
       return await p.execute(args, ctx);
     } catch (err) {
       return {
