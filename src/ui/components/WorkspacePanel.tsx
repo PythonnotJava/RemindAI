@@ -5,7 +5,8 @@
 //   2. 从独立的「历史标签页」变成「工作区 → 会话」两级树
 //   3. 提供删除与重命名，删除有二次确认防误删
 
-import { Fragment, useEffect, useState, useRef } from 'react';
+import { sessionTree } from '@/state/branches';
+import { useEffect, useState, useRef } from 'react';
 import { autoExpandFor, expand, isOpen, toggle as toggleFold } from '../workspaceFold';
 import { useApp, selectWorkspaceSessions } from '@/state/store';
 import { api } from '@/ui/api';
@@ -29,6 +30,7 @@ import {
   MessageSquare,
   Loader2,
   GitBranch,
+  ShieldAlert,
 } from 'lucide-react';
 import type { Session } from '@/core/types';
 
@@ -64,8 +66,6 @@ export function WorkspacePanel() {
   const renameWorkspace = useApp((s) => s.renameWorkspace);
   const removeWorkspace = useApp((s) => s.removeWorkspace);
   const selectWorkspace = useApp((s) => s.selectWorkspace);
-  const createSession = useApp((s) => s.createSession);
-  const selectSession = useApp((s) => s.selectSession);
   const renameSession = useApp((s) => s.renameSession);
   const deleteSession = useApp((s) => s.deleteSession);
   const backupWorkspace = useApp((s) => s.backupWorkspace);
@@ -171,25 +171,29 @@ export function WorkspacePanel() {
    * 侧栏里的一条会话 / 分支行。
    * 分支：缩进在父会话下面 + GitBranch 图标 + 没有改名也没有删除（store 里也禁删）。
    */
-  const renderSessionRow = (s: Session, wsId: string) => {
+  const renderSessionRow = (s: Session, wsId: string, depth: number) => {
     const busy = runs[s.id]?.running ?? false;
+    const waiting = runs[s.id]?.approval;
     const isBranch = Boolean(s.parentId);
     return (
       <div
         key={s.id}
+        style={depth ? { marginLeft: Math.min(depth, 6) * 14 } : undefined}
         className={`session-row ${s.id === activeSession ? 'active' : ''}${busy ? ' busy' : ''}${
           isBranch ? ' branch' : ''
         }`}
         onClick={() => {
-          void selectWorkspace(wsId).then(() => selectSession(s.id));
+          void selectWorkspace(wsId, { sessionId: s.id });
         }}
       >
         <span
           className={`session-dot${s.id === activeSession ? ' active' : ''}${busy ? ' busy' : ''}`}
           aria-hidden
-          title={busy ? t('ws.sessionBusy') : isBranch ? t('ws.branchLocked') : undefined}
+          title={waiting ? t('ws.waitingApproval') : busy ? t('ws.sessionBusy') : isBranch ? t('ws.branchLocked') : undefined}
         >
-          {busy ? (
+          {waiting ? (
+            <ShieldAlert size={13} style={{ color: 'var(--warn)' }} />
+          ) : busy ? (
             <Loader2 size={12} className="spin" />
           ) : isBranch ? (
             <GitBranch size={12} />
@@ -280,6 +284,7 @@ export function WorkspacePanel() {
             const wsSessions = sessions
               .filter((s) => s.workspaceId === ws.id)
               .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+            const waiting = wsSessions.some(s => runs[s.id]?.approval);
             const open = isOpen(expanded, ws.id, activeWs ?? null);
 
             return (
@@ -331,6 +336,9 @@ export function WorkspacePanel() {
                       {ws.name}
                     </span>
                   )}
+                  {waiting && !open && (
+                    <span title={t('ws.waitingApproval')} style={{ color: 'var(--warn)' }}><ShieldAlert size={13} /></span>
+                  )}
                   <span className="count">{wsSessions.length}</span>
 
                   <span className="row-actions" onClick={(e) => e.stopPropagation()}>
@@ -349,7 +357,7 @@ export function WorkspacePanel() {
                           className="icon-btn"
                           title={t('ws.newSession')}
                           onClick={() => {
-                            void selectWorkspace(ws.id).then(() => createSession(ws.id));
+                            void selectWorkspace(ws.id, { create: true });
                             setExpanded((e) => ({ ...e, [ws.id]: true }));
                           }}
                         >
@@ -400,20 +408,9 @@ export function WorkspacePanel() {
                         {t('ws.noSessions')}
                       </div>
                     )}
-                    {wsSessions
-                      .filter((s) => !s.parentId)
-                      .map((s) => {
-                        // 分支挂在原对话下面，成一棵子树（按分支序号升序）
-                        const branches = wsSessions
-                          .filter((b) => b.parentId === s.id)
-                          .sort((a, b) => (a.branchIndex ?? 0) - (b.branchIndex ?? 0));
-                        return (
-                          <Fragment key={s.id}>
-                            {renderSessionRow(s, ws.id)}
-                            {branches.map((b) => renderSessionRow(b, ws.id))}
-                          </Fragment>
-                        );
-                      })}
+                    {sessionTree(wsSessions).map(({ session, depth }) =>
+                      renderSessionRow(session, ws.id, depth),
+                    )}
                   </div>
                 )}
               </div>
@@ -435,7 +432,7 @@ export function WorkspacePanel() {
                 <>
                   {(() => {
                     // 删除父对话会把其下的分支一起带走 —— 明确告诉用户会删几个分支
-                    const n = sessions.filter((x) => x.parentId === confirm.id).length;
+                    const n = sessionTree(sessions, confirm.id).length - 1;
                     return n > 0
                       ? t('ws.confirmDeleteSessionBodyBranches', { name: confirm.label, n })
                       : t('ws.confirmDeleteSessionBody', { name: confirm.label });

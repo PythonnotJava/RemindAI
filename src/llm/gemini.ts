@@ -104,7 +104,7 @@ export async function* streamGemini(req: LlmRequest): AsyncGenerator<LlmStreamEv
   let promptTokens = 0;
   let completionTokens = 0;
   /** 缓存命中（Gemini 走隐式缓存，用量里报 cachedContentTokenCount） */
-  let cacheReadTokens = 0;
+  let cacheReadTokens: number | undefined;
   /** 收到过 candidates[0].finishReason：再看断开就当正常收尾 */
   let finishSeen = false;
 

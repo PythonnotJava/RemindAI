@@ -15,6 +15,9 @@ export interface LlmRequest {
 
 /** 线上消息：统一成 OpenAI 形状，由各协议适配器负责翻译 */
 export interface WireMessage {
+  /** 仅用于本地历史映射及识别自动插入的用户角色消息。 */
+  sourceId?: string;
+  synthetic?: boolean;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
   toolCalls?: WireToolCall[];
@@ -58,7 +61,7 @@ export type LlmStreamEvent =
        *
        * 各家字段名不同（OpenAI `prompt_tokens_details.cached_tokens` /
        * DeepSeek `prompt_cache_hit_tokens` / Anthropic `cache_read_input_tokens` /
-       * Gemini `cachedContentTokenCount`），这里统一成一个数；上游没报就是 0。
+       * Gemini `cachedContentTokenCount`）。未上报为 undefined，明确零命中为 0。
        */
       cacheReadTokens?: number;
       /** 本轮新写入缓存的 token（只有 Anthropic 会报 cache_creation_input_tokens） */

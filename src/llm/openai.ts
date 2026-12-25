@@ -79,8 +79,7 @@ export async function* streamOpenAi(req: LlmRequest): AsyncGenerator<LlmStreamEv
   let finishReason = 'stop';
   let promptTokens = 0;
   let completionTokens = 0;
-  /** 缓存命中 / 写入（上游不报就是 0） */
-  let cacheReadTokens = 0;
+  let cacheReadTokens: number | undefined;
   let cacheWriteTokens = 0;
   /** 收到过协议层的「说完了」信号（[DONE] / finish_reason）：之后再断就是正常收尾 */
   let sawDone = false;

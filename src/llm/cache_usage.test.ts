@@ -5,6 +5,7 @@
 // 也从来没给 Anthropic 打过 cache_control —— 每条都按全价计费。
 
 import { describe, expect, it, vi } from 'vitest';
+import { cacheUsageLog } from './cache_usage';
 
 let lines: string[] = [];
 /** 每次 openLineStream 收到的原始请求体（验 Anthropic 的 cache_control 断点） */
@@ -71,13 +72,25 @@ describe('三个协议都读出缓存命中', () => {
     expect(done.cacheReadTokens).toBe(320);
   });
 
-  it('OpenAI：上游不报缓存字段 → 0（不编数）', async () => {
+  it('OpenAI：上游不报缓存字段时日志不推断为零', async () => {
     lines = [
       'data: {"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":10}}\n\n',
       'data: [DONE]\n\n',
     ];
     const done = doneOf(await collect(streamOpenAi(base)));
+    expect(done.cacheReadTokens).toBeUndefined();
+    expect(cacheUsageLog(done.cacheReadTokens, done.promptTokens)).toBe('上游未返回缓存命中数据');
+  });
+
+  it('DeepSeek：明确上报零命中时主请求和摘要都标明来源', async () => {
+    lines = [
+      'data: {"choices":[],"usage":{"prompt_tokens":500,"prompt_cache_hit_tokens":0}}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    const done = doneOf(await collect(streamOpenAi(base)));
     expect(done.cacheReadTokens).toBe(0);
+    expect(cacheUsageLog(done.cacheReadTokens, 500)).toContain('上游明确返回 0');
+    expect(cacheUsageLog(done.cacheReadTokens)).toContain('上游明确返回 0');
   });
 
   it('Anthropic：cache_read / cache_creation 相加进 promptTokens（input_tokens 只是没命中的那部分）', async () => {

@@ -1,3 +1,4 @@
+import { archiveKey } from './branches';
 // 会话备份 —— 对应需求里的「工作目录下面的对话切换和备份」。
 //
 // 设计取舍：
@@ -43,6 +44,8 @@ export function buildBackup(
   const messages: Record<string, Message[]> = {};
   for (const s of sessions) {
     messages[s.id] = allMessages[s.id] ?? [];
+    const key = archiveKey(s.id);
+    if (allMessages[key]?.length) messages[key] = allMessages[key];
   }
   return {
     format: BACKUP_FORMAT,
@@ -102,6 +105,8 @@ export function planRestore(
     }
     newSessions.push({ ...s, workspaceId: targetWorkspaceId });
     newMessages[s.id] = backup.messages[s.id] ?? [];
+    const key = archiveKey(s.id);
+    if (backup.messages[key]?.length) newMessages[key] = backup.messages[key];
   }
 
   return { newSessions, newMessages, skippedCount };

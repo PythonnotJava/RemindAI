@@ -359,7 +359,7 @@ impl RemoteConn {
             serde_json::json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": { "name": "RemindAI", "version": "2.0.0" }
+                "clientInfo": { "name": "RemindAI", "version": "2.0.1" }
             }),
             REQUEST_TIMEOUT,
         )?;

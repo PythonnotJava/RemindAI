@@ -184,6 +184,8 @@ export async function runSubAgent(opts: RunSubAgentOptions): Promise<SubAgentRes
                   baseUrl: config.baseUrl,
                   apiKey: config.apiKey,
                   modelId: config.modelId,
+                  contextWindow: config.contextWindow,
+                  maxOutputTokens: config.maxOutputTokens,
                 },
                 head,
                 fid,

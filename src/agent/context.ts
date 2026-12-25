@@ -10,8 +10,9 @@
 //   faithful  —— 最近 8 轮原文 + 结构化摘要（尽量不丢细节）
 
 import type { LlmProtocol } from '@/core/types';
-import type { WireMessage } from '@/llm/types';
+import type { WireMessage, WireTool } from '@/llm/types';
 import { streamWithRecovery } from '@/llm/client';
+import { cacheUsageLog } from '@/llm/cache_usage';
 import { log } from '@/core/log';
 
 /** 各挡位保留的原文轮数（一个 user 消息算一轮的起点） */
@@ -40,23 +41,90 @@ export function estimateText(text: string): number {
 export function estimateMessagesTokens(messages: WireMessage[]): number {
   let total = 0;
   for (const m of messages) {
-    total += estimateText(m.content ?? '') + 4;
+    total += estimateText(m.content ?? '') + 4 + estimateText(m.toolCallId ?? '');
+    // 图片计费依模型及分辨率而异，预留独立预算，避免按 base64 字符数计费。
+    total += (m.images?.length ?? 0) * 2048;
     if (m.toolCalls) {
-      for (const tc of m.toolCalls) total += estimateText(tc.arguments) + 8;
+      for (const tc of m.toolCalls) total += estimateText(JSON.stringify(tc)) + 8;
     }
   }
   return total;
 }
 
+export function estimateTools(tools: WireTool[]): number {
+  return tools.length ? estimateText(JSON.stringify(tools)) + tools.length * 16 : 0;
+}
+
+/** 仅裁剪当前请求，优先保留指令、最新用户任务和最近完整的调用/结果组。 */
+export function recentContext(messages: WireMessage[], limit: number, target = limit): WireMessage[] {
+  let user = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role === 'user' && !m.synthetic) { user = i; break; }
+  }
+  const systems = messages.filter(m => m.role === 'system');
+  if (user < 0) throw new Error('上下文超限，缺少可安全保留的用户消息');
+  const latest = messages[user]!;
+  const notice: WireMessage = { role: 'system', content: '部分历史因上下文限制暂时省略。需要时请重新读取资料，先核实已执行操作，避免重复执行。' };
+  const out = [...systems, notice, latest];
+  const required = estimateMessagesTokens(out);
+  let left = limit - required;
+  if (left < 0) throw new Error('上下文超限：系统提示、工具或最新消息过长，请缩小附件或减少工具后重试');
+  // 软目标用于限制旧历史，必要指令和当前任务可以使用剩余的安全窗口。
+  left = Math.min(left, Math.max(0, target - required));
+  // 始终以完整消息组为单位保留后缀，不能留下孤立的 tool 结果。
+  let start = messages.length;
+  const preview: WireMessage[] = [];
+  while (start > user + 1) {
+    let i = start - 1;
+    while (i > user && messages[i]!.role === 'tool') i--;
+    if (i <= user || (i < start - 1 && !messages[i]!.toolCalls?.length)) break;
+    const cost = estimateMessagesTokens(messages.slice(i, start));
+    if (cost > left) {
+      // 一个 UI 回合可包含数千个工具结果。用只读文本摘录保留最近进展，
+      // 不伪造或截断协议中的 JSON 参数，不让模型误以为工具从未执行过。
+      const calls = messages[i]!.toolCalls;
+      if (calls?.length) {
+        const lines = calls.slice(-8).map((call, n) => {
+          const result = messages[i + 1 + Math.max(0, calls.length - 8) + n];
+          const text = result?.toolCallId === call.id ? result.content.slice(0, 360) : '';
+          return call.name + ': ' + text;
+        });
+        const excerpt: WireMessage = { role: 'assistant', content: '[近期工具结果摘录，部分省略]\n' + lines.join('\n') };
+        const size = estimateMessagesTokens([excerpt]);
+        if (size <= left) { preview.push(excerpt); left -= size; }
+      }
+      break;
+    }
+    left -= cost;
+    start = i;
+  }
+  // 还有余量时按整轮向前恢复，避免「继续」丢掉上一轮的任务。
+  let first = user;
+  while (first > 0) {
+    let i = first - 1;
+    while (i >= 0 && (messages[i]!.role !== 'user' || messages[i]!.synthetic)) i--;
+    if (i < 0) break;
+    const cost = estimateMessagesTokens(messages.slice(i, first));
+    if (cost > left) break;
+    left -= cost;
+    first = i;
+  }
+  return [...systems, notice, ...messages.slice(first, user + 1).filter(m => m.role !== 'system'),
+    ...preview, ...messages.slice(start).filter(m => m.role !== 'system')];
+}
+
 export interface CompactOptions {
   fidelity: Fidelity;
+  incremental?: boolean;
   /** 压缩后期的目标 token（loop 传窗口的 30~35%） */
   targetTokens: number;
-  /** 把一段消息压成文字摘要；由调用方提供（要发一次模型请求） */
+  /** 把一段消息分块压成文字摘要。 */
   summarize: (head: WireMessage[], fidelity: Fidelity) => Promise<string>;
 }
 
 export interface CompactResult {
+  summarizedIds?: string[];
   messages: WireMessage[];
   /** 被摘要掉的原始消息条数（UI 用来显示「已压缩 N 条」） */
   dropped: number;
@@ -75,7 +143,7 @@ function tailStartIndex(messages: WireMessage[], keepTurns: number): number {
   let seen = 0;
   let start = messages.length;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === 'user') {
+    if (messages[i]?.role === 'user' && !messages[i]?.synthetic) {
       seen++;
       if (seen >= keepTurns) {
         start = i;
@@ -109,7 +177,7 @@ export function renderForSummary(messages: WireMessage[]): string {
     if (m.role === 'user') {
       lines.push(`【用户】${(m.content ?? '').slice(0, 4000)}`);
     } else if (m.role === 'assistant') {
-      const text = (m.content ?? '').slice(0, 2000);
+      const text = m.content.startsWith('[上下文摘要') ? m.content : (m.content ?? '').slice(0, 2000);
       if (text.trim()) lines.push(`【助手】${text}`);
       for (const tc of m.toolCalls ?? []) {
         lines.push(`【助手调用工具】${tc.name}(${tc.arguments.slice(0, 400)})`);
@@ -169,7 +237,11 @@ export async function compactMessages(
     rest = rest.slice(1);
   }
 
-  const start = tailStartIndex(rest, KEEP_TURNS[opts.fidelity]);
+  let keep = KEEP_TURNS[opts.fidelity];
+  let start = tailStartIndex(rest, keep);
+  while (keep > 1 && estimateMessagesTokens(rest.slice(start)) > opts.targetTokens) {
+    start = tailStartIndex(rest, --keep);
+  }
   const head = rest.slice(0, start);
   const tail = rest.slice(start);
 
@@ -178,7 +250,22 @@ export async function compactMessages(
     return { messages, dropped: 0, before, after: before };
   }
 
-  let summary = (await opts.summarize(head, opts.fidelity)).trim();
+  // 再次压缩时合并上一次的摘要，避免一直携带旧摘要或缓存错版本。
+  const previous = systems.filter(m => m.content.startsWith('[上下文摘要'));
+  const input: WireMessage[] = [
+    ...previous.map(m => ({ role: 'assistant' as const, content: m.content })), ...head,
+  ];
+  for (const m of previous) systems.splice(systems.indexOf(m), 1);
+  // 旧摘要能装下时只发新增部分，避免每轮改写旧结论。预算不足才合并重压。
+  const available = opts.targetTokens - estimateMessagesTokens(systems) - estimateMessagesTokens(tail) - 80;
+  const append = opts.incremental && previous.length > 0 && estimateMessagesTokens(previous) <= available / 2;
+  let summary = (await opts.summarize(append ? head : input, opts.fidelity)).trim();
+  if (append && summary.length >= 8) {
+    const earlier = previous.map(m => m.content.replace(/^\[上下文摘要[^\]]*\]\s*/, '')).join('\n');
+    const combined = earlier + '\n\n【后续进展】\n' + summary;
+    summary = estimateText(combined) <= available ? combined
+      : (await opts.summarize([{ role: 'assistant', content: '[上下文摘要]\n' + combined }], opts.fidelity)).trim();
+  }
   // 摘要为空 = 压缩失败。抛出去让 loop 的 try/catch 接住，
   // 原来的消息原样保留（宁可这次不压，也不能把历史删了）。
   if (!summary || summary.length < 8) {
@@ -222,6 +309,7 @@ export async function compactMessages(
 
   return {
     messages: out,
+    summarizedIds: head.flatMap(m => m.sourceId ? [m.sourceId] : []),
     dropped: head.length,
     before,
     after: estimateMessagesTokens(out),
@@ -235,6 +323,7 @@ export interface LlmTarget {
   apiKey: string;
   modelId: string;
   maxOutputTokens?: number;
+  contextWindow?: number;
 }
 
 /**
@@ -263,8 +352,42 @@ export async function summarizeWithModel(
   head: WireMessage[],
   fidelity: Fidelity,
   signal?: AbortSignal,
+  cache?: SummaryCache,
 ): Promise<string> {
-  return summarizeTextWithModel(target, renderForSummary(head), fidelity, signal);
+  return summarizeTextWithModel(target, renderForSummary(head), fidelity, signal, cache);
+}
+
+type SummaryCache = Pick<Awaited<ReturnType<typeof import('@/state/session_summary').openSummary>>,
+  'partKey' | 'readPart' | 'savePart'>;
+
+// 所有会话共享摘要配额，不占用主对话请求的队列。排队时也能立即取消。
+const SUMMARY_LIMIT = 3;
+let activeSummaries = 0;
+const waiting: Array<() => void> = [];
+async function withSummarySlot<T>(signal: AbortSignal, run: () => Promise<T>) {
+  signal.throwIfAborted();
+  if (activeSummaries < SUMMARY_LIMIT) activeSummaries++;
+  else await new Promise<void>((resolve, reject) => {
+    const enter = () => {
+      signal.removeEventListener('abort', cancel);
+      resolve();
+    };
+    const cancel = () => {
+      const index = waiting.indexOf(enter);
+      if (index >= 0) waiting.splice(index, 1);
+      reject(signal.reason);
+    };
+    waiting.push(enter);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+  try {
+    signal.throwIfAborted();
+    return await run();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else activeSummaries--;
+  }
 }
 
 /**
@@ -276,19 +399,88 @@ export async function summarizeTextWithModel(
   transcript: string,
   fidelity: Fidelity,
   signal?: AbortSignal,
+  cache?: SummaryCache,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const window = target.contextWindow || 128_000;
+  const chunkLimit = Math.min(200_000, Math.floor(window * 0.45));
+  if (chunkLimit < 128) throw new Error('上下文窗口过小，无法生成摘要');
+  const parts: string[] = [];
+  // 按字符权重切分，优先在换行处分隔。单条超长文本也必须拆开。
+  let start = 0, offset = 0, units = 0, newline = 0;
+  const split = (end: number) => {
+    parts.push(transcript.slice(start, end));
+    start = end;
+  };
+  for (const ch of transcript) {
+    units += ch.codePointAt(0)! >= 0x2e80 ? 8 : 3;
+    offset += ch.length;
+    if (ch === '\n') newline = offset;
+    if (units >= chunkLimit * 12) {
+      const end = newline > (start + offset) / 2 ? newline : offset;
+      split(end);
+      units = estimateText(transcript.slice(end, offset)) * 12;
+    }
+  }
+  if (offset > start || !parts.length) split(offset);
+  const summaries: string[] = [];
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener('abort', abort, { once: true });
+  const stop = controller.signal;
+  let index = 0, reused = 0;
+  const worker = async () => {
+    while (index < parts.length) {
+      stop.throwIfAborted();
+      const i = index++;
+      const part = parts[i]!;
+      const key = cache ? await cache.partKey(JSON.stringify([
+        target.protocol, target.baseUrl, target.modelId, target.maxOutputTokens, window,
+        fidelity, summaryInstruction(fidelity), part,
+      ])) : '';
+      const saved = cache?.readPart(key);
+      if (saved) {
+        summaries[i] = saved;
+        reused++;
+        continue;
+      }
+      summaries[i] = await withSummarySlot(stop, () => summarizePart(target, part, fidelity, window, stop));
+      stop.throwIfAborted();
+      if (parts.length > 1 || summaries[i]!.length >= 8) await cache?.savePart(key, summaries[i]!);
+    }
+  };
+  const workers = Array.from({ length: Math.min(parts.length, SUMMARY_LIMIT) }, worker);
+  try {
+    await Promise.all(workers);
+    stop.throwIfAborted();
+    if (reused) log('info', 'agent', `本次复用已完成摘要 ${reused}/${parts.length} 块`);
+  } catch (e) {
+    controller.abort();
+    await Promise.allSettled(workers);
+    throw e;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
+  return summaries.join('\n\n');
+}
+
+async function summarizePart(
+  target: LlmTarget, transcript: string, fidelity: Fidelity, window: number, signal?: AbortSignal,
 ): Promise<string> {
   const req: WireMessage[] = [
     { role: 'system', content: summaryInstruction(fidelity) },
     { role: 'user', content: transcript },
   ];
-  const base = SUMMARY_MAX_TOKENS[fidelity] ?? 16_000;
+  const ceiling = Math.min(target.maxOutputTokens || Infinity,
+    Math.floor(window * 0.85) - estimateMessagesTokens(req));
+  if (ceiling < 1) throw new Error('上下文窗口不足，无法生成摘要');
+  const base = Math.min(SUMMARY_MAX_TOKENS[fidelity] ?? 16_000, ceiling);
 
   let text = '';
   let err = '';
   let finishReason = '';
   let promptTokens = 0;
   let completionTokens = 0;
-  let cacheReadTokens = 0;
   let budget = base;
   let attempts = 0;
 
@@ -304,7 +496,7 @@ export async function summarizeTextWithModel(
     finishReason = '';
     promptTokens = 0;
     completionTokens = 0;
-    cacheReadTokens = 0;
+    let cacheReadTokens: number | undefined;
     try {
       for await (const ev of streamWithRecovery({
         protocol: target.protocol,
@@ -322,7 +514,7 @@ export async function summarizeTextWithModel(
           finishReason = ev.finishReason ?? '';
           promptTokens = ev.promptTokens ?? 0;
           completionTokens = ev.completionTokens ?? 0;
-          cacheReadTokens = ev.cacheReadTokens ?? 0;
+          cacheReadTokens = ev.cacheReadTokens;
           break;
         }
         // reasoning 事件继续读、不 break：推理模型（如 deepseek-v4.1-flash）会先吐
@@ -332,6 +524,7 @@ export async function summarizeTextWithModel(
     } catch (e) {
       // 摘要失败：交给 compactMessages 抛错并放弃这次压缩。
       // 绝不能拿空摘要去替换历史——那等于把前半段对话直接删掉。
+      if (signal?.aborted || (e instanceof Error && e.name === 'AbortError')) throw e;
       err = e instanceof Error ? e.message : String(e);
       break; // 请求本身失败，重发也一样
     }
@@ -342,23 +535,24 @@ export async function summarizeTextWithModel(
       got ? 'info' : 'warn',
       'agent',
       `摘要请求（${fidelity}，预算 ${budget} tok，第 ${attempts}/2 次）：prompt ${promptTokens} tok` +
-        `（缓存命中 ${cacheReadTokens}）· 输出 ${completionTokens} tok · ` +
+        `（${cacheUsageLog(cacheReadTokens)}）· 输出 ${completionTokens} tok · ` +
         `finish_reason=${finishReason || '未知'} · 正文 ${got.length} 字` +
         (err ? ` · 错误：${err.slice(0, 200)}` : ''),
     );
-    if (got) break;
+    if (got && (finishReason !== 'length' || budget >= ceiling)) break;
     if (attempt === 0) {
       // 空正文就再试一次；上次是 length（预算被思考吃光）才加倍预算
-      if (finishReason === 'length') budget = base * 2;
+      if (finishReason === 'length') budget = Math.min(ceiling, base * 2);
       continue;
     }
   }
 
   const out = text.trim();
   // 空摘要要带上原因，否则压错误就被 loop 的 catch 吞成「什么都没发生」
-  if (!out && err) throw new Error(`摘要请求失败：${err}`);
-  if (!out && finishReason === 'length') {
-    throw new Error(`摘要为空：输出预算 ${budget} tok 被思考用光（finish_reason=length）`);
+  if (err) throw new Error(`摘要请求失败：${err}`);
+  if (finishReason === 'length') {
+    throw new Error(out ? '摘要输出被截断，保留原始历史（finish_reason=length）'
+      : `摘要为空：输出预算 ${budget} tok 被思考用光（finish_reason=length）`);
   }
   if (!out) {
     throw new Error(`摘要为空：finish_reason=${finishReason || '未知'}，重试一次后正文仍是 0 字`);
@@ -367,5 +561,5 @@ export async function summarizeTextWithModel(
 }
 
 function countTurns(messages: WireMessage[]): number {
-  return messages.filter((m) => m.role === 'user').length;
+  return messages.filter((m) => m.role === 'user' && !m.synthetic).length;
 }

@@ -9,20 +9,21 @@
 
 // ───────────────────────────── 通知 ─────────────────────────────
 
-let permissionRequested = false;
+let permissionRequest: Promise<boolean> | undefined;
 
 /** 请求通知权限。只在用户交互后调用，否则浏览器会拒绝。 */
 export async function ensureNotifyPermission(): Promise<boolean> {
-  if (!('Notification' in window)) return false;
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
   if (Notification.permission === 'granted') return true;
   if (Notification.permission === 'denied') return false;
-  if (permissionRequested) return false;
-  permissionRequested = true;
+  if (permissionRequest) return permissionRequest;
   try {
-    const p = await Notification.requestPermission();
-    return p === 'granted';
+    permissionRequest = Notification.requestPermission().then(p => p === 'granted');
+    return await permissionRequest;
   } catch {
     return false;
+  } finally {
+    permissionRequest = undefined;
   }
 }
 
@@ -39,11 +40,11 @@ export interface NotifyOptions {
  * 默认只在窗口失去焦点时弹——用户正盯着界面时再弹一遍是干扰。
  */
 export async function notify(opts: NotifyOptions): Promise<void> {
-  const focused = document.hasFocus();
-  if (focused && !opts.force) return;
+  const inForeground = () => !document.hidden && document.hasFocus();
+  if (!opts.force && inForeground()) return;
 
   const granted = await ensureNotifyPermission();
-  if (!granted) return;
+  if (!granted || (!opts.force && inForeground())) return;
 
   try {
     // 正文太长会截断显示，这里主动截到 200 字

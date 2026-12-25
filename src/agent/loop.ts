@@ -13,7 +13,7 @@
 import type { AgentEvent, LoopBudget, LoopState, StopReason } from '@/core/types';
 import type { WireMessage, WireTool, WireToolCall } from '@/llm/types';
 import { logError } from '@/core/log';
-import { estimateMessagesTokens, type CompactResult } from './context';
+import { estimateMessagesTokens, estimateTools, recentContext, type CompactResult } from './context';
 import {
   classifyToolResult,
   DEFAULT_EVICTION,
@@ -41,6 +41,7 @@ export interface ToolOutcome {
 }
 
 export interface AgentConfig {
+  onRequestStart?: () => void;
   protocol: LlmProtocol;
   baseUrl: string;
   apiKey: string;
@@ -369,6 +370,7 @@ export async function* runAgent(
   let round = 0;
   /** 压缩冷却到哪个 turn 为止（state.turn 超过它才再尝试压缩） */
   let compactBlockedUntilTurn = 0;
+  let retryInputLimit: number | undefined;
   /** 上一次追加进历史的账本快照文本 —— 一样就不再追加（避免历史里堆满重复快照） */
   let ledgerSnapshot = '';
 
@@ -506,7 +508,7 @@ export async function* runAgent(
         if (block && block !== ledgerSnapshot) {
           ledgerSnapshot = block;
           messages.push({
-            role: 'user',
+            role: 'user', synthetic: true,
             content: `${LEDGER_SNAPSHOT_PREFIX}\n${block}`,
           });
         }
@@ -517,19 +519,28 @@ export async function* runAgent(
       // 原来是 0.75 —— 默认模型卡 1M 窗口时等于 750k，会话常年顶在 40–57 万 token
       // 之间跑（日志实测）。每条请求都为那点增量重发整段，缓存即便命中也吃得凶，
       // 不命中就是天价。压到 0.5 触发、压到 0.3。
-      const estimated = estimateMessagesTokens(messages);
-      const window = config.contextWindow ?? 128_000;
+      let estimated = estimateMessagesTokens(messages);
+      const window = config.contextWindow || 128_000;
+      const tools = config.getTools ? config.getTools() : config.tools;
+      const toolTokens = estimateTools(tools);
+      // 给协议开销和估算误差留 15%。允许动态降低输出，不让大输出设置挤掉全部输入。
+      const available = Math.floor(window * 0.85) - toolTokens;
+      const reserve = Math.min(config.maxOutputTokens, Math.floor(window * 0.1));
+      const inputLimit = Math.min(available - reserve, retryInputLimit ?? Infinity);
       if (
         config.compact &&
-        estimated > window * COMPACT_TRIGGER_RATIO &&
+        retryInputLimit === undefined &&
+        (estimated + toolTokens > window * COMPACT_TRIGGER_RATIO || estimated > inputLimit) &&
+        inputLimit > 0 &&
         state.turn > compactBlockedUntilTurn
       ) {
         try {
-          const target = Math.floor(window * COMPACT_TARGET_RATIO);
+          const target = Math.min(inputLimit, Math.floor(window * COMPACT_TARGET_RATIO));
           const res = await config.compact(messages, target);
           if (res.dropped > 0) {
             messages.length = 0;
             messages.push(...res.messages);
+            estimated = estimateMessagesTokens(messages);
             // 压缩把历史换成了摘要 —— 快照消息可能一起没了，下一轮重新追加一份
             ledgerSnapshot = '';
             yield {
@@ -540,9 +551,11 @@ export async function* runAgent(
             };
           }
         } catch (e) {
-          // 压缩失败不阻断主流程，但必须留痕 —— 之前这里是空 catch，
-          // 「上下文涨到 81% 还不压」查了半天才发现是摘要一直失败被吞了。
-          // 同时进冷却：别下一个 turn 又立刻重发一条大摘要请求。
+          if (opts.signal.aborted || (e instanceof Error && e.name === 'AbortError')) {
+            stopReason = 'user_cancelled';
+            break;
+          }
+          // 摘要失败仍需经过下方的本地预算检查。
           compactBlockedUntilTurn = state.turn + COMPACT_FAIL_COOLDOWN_TURNS;
           logError(
             'agent',
@@ -553,19 +566,47 @@ export async function* runAgent(
         }
       }
 
+      if (opts.signal.aborted) {
+        stopReason = 'user_cancelled';
+        break;
+      }
+      const before = estimated;
+      let outbound = messages;
+      if (before > inputLimit) {
+        try {
+          outbound = recentContext(messages, inputLimit, Math.floor(window * COMPACT_TARGET_RATIO));
+        } catch (err) {
+          yield { type: 'error', message: err instanceof Error ? err.message : String(err) };
+          stopReason = 'error';
+          break;
+        }
+      }
+      const after = outbound === messages ? before : estimateMessagesTokens(outbound);
+      const output = Math.min(config.maxOutputTokens, available - after,
+        retryInputLimit === undefined ? Infinity : Math.max(1, reserve));
+      if (after > inputLimit || !(output > 0)) {
+        yield { type: 'error', message: '上下文超限，请检查模型窗口、工具数量和最新消息长度' };
+        stopReason = 'error';
+        break;
+      }
+      if (outbound !== messages) {
+        yield { type: 'compact', localOnly: true, before, after,
+          dropped: Math.max(0, messages.length - outbound.length + 1) };
+      }
       let text = '';
       let reasoning = '';
       let toolCalls: WireToolCall[] = [];
 
       try {
+        config.onRequestStart?.();
         for await (const ev of streamWithRecovery({
           protocol: config.protocol,
           baseUrl: config.baseUrl,
           apiKey: config.apiKey,
           modelId: config.modelId,
-          messages,
-          tools: config.getTools ? config.getTools() : config.tools,
-          maxOutputTokens: config.maxOutputTokens,
+          messages: outbound,
+          tools,
+          maxOutputTokens: output,
           signal: opts.signal,
         })) {
           if (ev.type === 'text') {
@@ -595,36 +636,18 @@ export async function* runAgent(
           stopReason = 'user_cancelled';
           break;
         }
-        // 上下文超限：强制压缩后重试一轮
-        if (e instanceof ContextOverflowError && config.compact) {
-          try {
-            const window2 = config.contextWindow ?? 128_000;
-            const res = await config.compact(
-              messages,
-              Math.floor(window2 * COMPACT_TARGET_RATIO),
-            );
-            messages.length = 0;
-            messages.push(...res.messages);
-            ledgerSnapshot = '';
-            yield {
-              type: 'compact',
-              dropped: res.dropped,
-              before: res.before,
-              after: res.after,
-            };
-            state.turn--; // 这一轮不算数
-            continue;
-          } catch {
-            yield { type: 'error', message: `上下文超限且压缩失败：${e.message}` };
-            stopReason = 'error';
-            break;
-          }
+        // 实际分词可能高于估算。只允许一次严格缩小的重试，绝不原样循环。
+        if (e instanceof ContextOverflowError && retryInputLimit === undefined) {
+          retryInputLimit = Math.floor(after / 2);
+          state.turn--;
+          continue;
         }
         yield { type: 'error', message: e.message };
         stopReason = 'error';
         break;
       }
 
+      retryInputLimit = undefined;
       // 多轮（含被催办的情况）把叙述拼起来，否则后面的轮次会覆盖前面的
       if (text.trim() !== '') {
         finalText = finalText ? `${finalText}\n\n${text}` : text;
@@ -646,7 +669,7 @@ export async function* runAgent(
           if (stallRetries < MAX_STALL_RETRIES) {
             stallRetries++;
             state.noProgressStreak = Math.max(0, budget.noProgressLimit - 1);
-            messages.push({ role: 'user', content: stallNudge(lastFailures, stallRetries) });
+            messages.push({ role: 'user', synthetic: true, content: stallNudge(lastFailures, stallRetries) });
             yield { type: 'turn_end', turn: state.turn, hasToolCalls: false, nudged: true };
             continue;
           }
@@ -682,7 +705,7 @@ export async function* runAgent(
           state.turn < budget.maxTurns
         ) {
           intentNudges++;
-          messages.push({ role: 'user', content: NUDGE_TEXT });
+          messages.push({ role: 'user', synthetic: true, content: NUDGE_TEXT });
           yield { type: 'turn_end', turn: state.turn, hasToolCalls: false, nudged: true };
           continue;
         }
@@ -923,7 +946,7 @@ export async function* runAgent(
         // 纯文本模型直接不塞 —— 它看不懂图，只会白烧 token。
         if (result.images?.length && config.acceptsImages) {
           messages.push({
-            role: 'user',
+            role: 'user', synthetic: true,
             content: `（${job.call.name} 返回的图片，共 ${result.images.length} 张 —— 直接看图上有什么）`,
             images: result.images,
           });
@@ -968,7 +991,7 @@ export async function* runAgent(
           if (stallRetries < MAX_STALL_RETRIES) {
             stallRetries++;
             state.noProgressStreak = Math.max(0, budget.noProgressLimit - 1);
-            messages.push({ role: 'user', content: stallNudge(lastFailures, stallRetries) });
+            messages.push({ role: 'user', synthetic: true, content: stallNudge(lastFailures, stallRetries) });
             continue;
           }
           yield { type: 'error', message: stallErrorText(lastFailures) };
@@ -990,7 +1013,7 @@ export async function* runAgent(
     if (!cont) break;
 
     const prompt = opts.continuationPrompt?.(round + 1) ?? defaultContinuation(round + 1);
-    messages.push({ role: 'user', content: prompt });
+    messages.push({ role: 'user', synthetic: true, content: prompt });
   }
 }
 

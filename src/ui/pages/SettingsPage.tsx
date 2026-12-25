@@ -1,3 +1,4 @@
+import { ensureNotifyPermission } from '@/core/system';
 import { useCallback, useEffect, useState } from 'react';
 import { api, call, type SkillLink } from '@/ui/api';
 import { listen } from '@tauri-apps/api/event';
@@ -31,7 +32,7 @@ export const ACCENT_COLORS = [
   { id: 'dusk', hex: '#ff8c42', labelKey: 'settings.accentDusk' },
 ];
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.0.1';
 
 export function SettingsPage() {
   const settings = useApp((s) => s.settings);
@@ -365,7 +366,18 @@ export function SettingsPage() {
             <div className="control">
               <button
                 className={`switch ${settings.notifyOnBlur ? 'on' : ''}`}
-                onClick={() => void update({ notifyOnBlur: !settings.notifyOnBlur })}
+                role="switch"
+                aria-label={t('settings.notifyBlur')}
+                aria-checked={settings.notifyOnBlur}
+                onClick={() => {
+                  const enabled = !settings.notifyOnBlur;
+                  void update({ notifyOnBlur: enabled });
+                  if (enabled) void ensureNotifyPermission().then(granted => {
+                    if (!granted && useApp.getState().settings.notifyOnBlur) {
+                      toast('info', t('settings.notifyDenied'));
+                    }
+                  });
+                }}
               />
             </div>
           </div>

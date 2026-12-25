@@ -4,8 +4,12 @@
 // 影响工具权限），拆多个 store 会带来大量跨 store 同步。单一 store + selector 更稳。
 
 import { create } from 'zustand';
+import type { Approval } from './chat_task';
+import { clearSummary } from './session_summary';
+import { archiveKey, replaceHistory, sessionTree, versionOf } from './branches';
 import type {
   AppSettings,
+  AgentEvent,
   Message,
   ModelCard,
   Session,
@@ -109,14 +113,14 @@ interface AppState {
   importWorkspace: (path: string) => Promise<void>;
   renameWorkspace: (id: string, name: string) => Promise<void>;
   removeWorkspace: (id: string) => Promise<void>;
-  selectWorkspace: (id: string) => Promise<void>;
+  selectWorkspace: (id: string, target?: { sessionId: string } | { create: true }) => Promise<void>;
 
-  createSession: (workspaceId: string) => Promise<void>;
+  createSession: (workspaceId: string) => Promise<string>;
   /**
-   * 从父会话分叉出一个新会话（分支）：继承 context 摘要，独立消息；
+   * 从父会话分叉出一个新会话（分支）：默认共享历史快照，也可显式选择摘要；
    * 命名「分支 n」/ 不可删除 / 父会话删除时级联删除。返回新会话 id。
    */
-  createBranch: (parentId: string, inheritedSummary: string) => Promise<string | null>;
+  createBranch: (parentId: string, inheritedSummary?: string, memo?: Session['forkMemo']) => Promise<string | null>;
   selectSession: (id: string) => Promise<void>;
   renameSession: (id: string, title: string) => Promise<void>;
   /** 局部更新会话字段（切换模型卡等） */
@@ -135,10 +139,10 @@ interface AppState {
    * （见 MessageList 的渲染顺序），而不是等跑完挂在整条回复后面。
    */
   insertMessageBeforeIn: (sessionId: string, beforeId: string, m: Message) => void;
-  /** 改指定会话最后一条 assistant 消息 */
-  updateLastAssistantIn: (sessionId: string, patch: Partial<Message>) => void;
+  /** 指定消息 ID 时只更新该条，已被删除则放弃写入。 */
+  updateLastAssistantIn: (sessionId: string, patch: Partial<Message>, assistantId?: string) => void;
   /** 更新某个会话的运行态；活动会话会同步到兼容字段 */
-  setRun: (sessionId: string, patch: Partial<SessionRun>) => void;
+  setRun: (sessionId: string, patch: Partial<SessionRun>, expectedRunId?: string) => void;
   /** 删除单条消息 */
   deleteMessage: (id: string) => void;
   /** 修改单条消息（编辑用户消息用） */
@@ -261,6 +265,11 @@ async function saveSlot(key: string, value: unknown): Promise<void> {
 
 /** 一个会话的运行时状态 */
 export interface SessionRun {
+  phase?: import('./chat_task').RunPhase;
+  runId?: string;
+  approval?: Approval | null;
+  budget?: Extract<AgentEvent, { type: 'budget' }> | null;
+  budgetStopped?: boolean;
   running: boolean;
   /** 流式正文（已节流后的快照） */
   text: string;
@@ -270,6 +279,19 @@ export interface SessionRun {
   startedAt: number;
 }
 
+function discardSessions(state: AppState, ids: Iterable<string>) {
+  const runs = { ...state.runs };
+  const grants = { ...state.settings.toolGrantsBySession };
+  for (const id of ids) {
+    void clearSummary(id);
+    delete runs[id];
+    delete grants[id];
+  }
+  return { runs, settings: { ...state.settings, toolGrantsBySession: grants } };
+}
+
+// 快速切换时，只允许最后一次导航的异步读取更新当前视图。
+let navigation = 0;
 export const useApp = create<AppState>((set, get) => ({
   workspaces: [],
   mcpErrors: {},
@@ -434,8 +456,11 @@ export const useApp = create<AppState>((set, get) => ({
     const allMessages = await loadSlot<Record<string, Message[]>>('messages', {});
     messagesCache = allMessages;
     const restored: Record<string, Message[]> = {};
+    const frozen = new Set(get().sessions.flatMap(s => s.forkRefs ?? []));
     for (const [sid, list] of Object.entries(allMessages)) {
-      restored[sid] = recoverMessages(Array.isArray(list) ? list : []);
+      restored[sid] = Array.isArray(list)
+        ? (sid.startsWith('@fork/') ? list : recoverMessages(list, frozen))
+        : [];
     }
     set({
       messagesBySession: restored,
@@ -478,16 +503,20 @@ export const useApp = create<AppState>((set, get) => ({
       await api.removeWorkspace(id);
       const workspaces = get().workspaces.filter((w) => w.id !== id);
       const sessions = get().sessions.filter((s) => s.workspaceId !== id);
+      const removed = get().sessions.filter(s => s.workspaceId === id).map(s => s.id);
+      const active = get().activeWorkspaceId === id;
       set({
         workspaces,
         sessions,
-        activeWorkspaceId: get().activeWorkspaceId === id ? (workspaces[0]?.id ?? null) : get().activeWorkspaceId,
-        activeSessionId: null,
-        messages: [],
-        skills: [],
-  builtinSkillNames: [],
-  userSkillNames: [],
+        ...discardSessions(get(), removed),
+        ...(active ? {
+          activeWorkspaceId: workspaces[0]?.id ?? null, activeSessionId: null,
+          messages: [], skills: [], builtinSkillNames: [], userSkillNames: [],
+          running: false, streamingText: '', streamingReasoning: '', streamingToolCalls: [],
+        } : {}),
       });
+      if (active) void get().refreshSkills();
+      await saveSlot('settings', get().settings);
       await saveSlot('sessions', sessions);
       get().toast('success', t('store.workspaceRemoved'));
     } catch (e) {
@@ -495,9 +524,20 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
 
-  async selectWorkspace(id) {
+  async selectWorkspace(id, targetView) {
+    const ticket = ++navigation;
     const ws = get().workspaces.find((w) => w.id === id);
     if (!ws) return;
+    const openTarget = async (target: NonNullable<typeof targetView>) => {
+      if ('create' in target) await get().createSession(id);
+      else if (get().sessions.some(s => s.id === target.sessionId && s.workspaceId === id)) {
+        await get().selectSession(target.sessionId);
+      }
+    };
+    // 同目录的会话切换复用已加载的技能，避免先显示一个临时空会话。
+    if (targetView && get().activeWorkspaceId === id && get().activeSessionId) {
+      return openTarget(targetView);
+    }
     set({
       activeWorkspaceId: id,
       activeSessionId: null,
@@ -506,10 +546,14 @@ export const useApp = create<AppState>((set, get) => ({
       running: false,
       streamingText: '',
       streamingReasoning: '',
+      streamingToolCalls: [],
     });
     // 走 refreshSkills 而不是只读工作目录：技能索引是「内置 + 全局用户 + 工作目录」
     // 三类合并，这里只读工作目录会让切完工作区后其余两类凭空消失。
     await get().refreshSkills();
+
+    if (ticket !== navigation || get().activeWorkspaceId !== id) return;
+    if (targetView) return openTarget(targetView);
 
     // 落回这个工作区上次用的会话（A→B→A 回来就能接着干）。
     // 会话被删了、或数据漂移到别的工作区，就当没记住。
@@ -526,6 +570,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   async createSession(workspaceId) {
+    ++navigation;
     const now = new Date().toISOString();
     const card = get().modelCards.find((c) => c.isDefault) ?? get().modelCards[0];
     const s: Session = {
@@ -543,26 +588,32 @@ export const useApp = create<AppState>((set, get) => ({
       sessions,
       activeSessionId: s.id,
       messages: [],
+      messagesBySession: { ...get().messagesBySession, [s.id]: [] },
       running: false,
       streamingText: '',
       streamingReasoning: '',
+      streamingToolCalls: [],
     });
     set({ lastSessionByWs: { ...get().lastSessionByWs, [workspaceId]: s.id } });
     await saveSlot('sessions', sessions);
+    if (get().activeSessionId !== s.id) return s.id;
     void saveSlot('ui_state', {
       sessionId: s.id,
       workspaceId,
       tab: get().lastTab,
       lastSessionByWs: get().lastSessionByWs,
     });
+    return s.id;
   },
 
   async selectSession(id) {
+    const ticket = ++navigation;
     const s = get().sessions.find((x) => x.id === id);
     if (!s) return;
     // 内存里有就直接用（可能是别的会话正在跑、刚追加过的）
     const cached = get().messagesBySession[id];
     const list = cached ?? (await loadSlot<Record<string, Message[]>>('messages', {}))[id] ?? [];
+    if (navigation !== ticket || !get().sessions.some(x => x.id === id)) return;
     const run = get().runs[id];
     set({
       activeSessionId: id,
@@ -606,11 +657,8 @@ export const useApp = create<AppState>((set, get) => ({
     // 分支不可单独删除（只能随父会话一起没）。界面也不给删除按钮，这里兜底。
     if (gone?.parentId) return;
     // 父会话删除时，挂在它下面的分支一并删除
-    const doomed = new Set<string>([id]);
-    for (const s of get().sessions) {
-      if (s.parentId === id) doomed.add(s.id);
-    }
-    if (gone && get().lastSessionByWs[gone.workspaceId] === id) {
+    const doomed = new Set(sessionTree(get().sessions, id).map(row => row.session.id));
+    if (gone && doomed.has(get().lastSessionByWs[gone.workspaceId] ?? '')) {
       const { [gone.workspaceId]: _drop, ...rest } = get().lastSessionByWs;
       set({ lastSessionByWs: rest });
     }
@@ -619,16 +667,23 @@ export const useApp = create<AppState>((set, get) => ({
     const messagesBySession = { ...get().messagesBySession };
     for (const sid of doomed) {
       delete messagesBySession[sid];
-      if (messagesCache) delete messagesCache[sid];
+      delete messagesBySession[archiveKey(sid)];
+      if (messagesCache) {
+        delete messagesCache[sid];
+        delete messagesCache[archiveKey(sid)];
+      }
     }
     const sessions = get().sessions.filter((s) => !doomed.has(s.id));
     set({
       sessions,
       messagesBySession,
+      ...discardSessions(get(), doomed),
+      ...(activeGone ? { running: false, streamingText: '', streamingReasoning: '', streamingToolCalls: [] } : {}),
       activeSessionId: activeGone ? null : get().activeSessionId,
       messages: activeGone ? [] : get().messages,
     });
     await saveSlot('sessions', sessions);
+    await saveSlot('settings', get().settings);
     // 消息槽位里也把被删会话（含分支）的记录清掉，别留尸体
     if (messagesCache) {
       const snapshot = { ...messagesCache };
@@ -639,7 +694,8 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
 
-  async createBranch(parentId, inheritedSummary) {
+  async createBranch(parentId, inheritedSummary, memo) {
+    ++navigation;
     const parent = get().sessions.find((s) => s.id === parentId);
     if (!parent) return null;
     // 同父下取最小未用序号（分支不能删，正常就是 1、2、3…递增）
@@ -660,7 +716,9 @@ export const useApp = create<AppState>((set, get) => ({
       modelCardId: parent.modelCardId,
       parentId,
       branchIndex: n,
-      inheritedSummary,
+      ...(inheritedSummary !== undefined
+        ? { inheritedSummary }
+        : { forkRefs: listOf(get(), parentId).map(versionOf), forkMemo: memo ?? parent.forkMemo }),
     };
     const sessions = [s, ...get().sessions];
     set({
@@ -674,7 +732,9 @@ export const useApp = create<AppState>((set, get) => ({
       streamingToolCalls: [],
     });
     set({ lastSessionByWs: { ...get().lastSessionByWs, [parent.workspaceId]: s.id } });
-    await saveSlot('sessions', sessions);
+    await messagesWriteChain;
+    await saveSlot('sessions', get().sessions);
+    if (get().activeSessionId !== s.id) return s.id;
     void saveSlot('ui_state', {
       sessionId: s.id,
       workspaceId: parent.workspaceId,
@@ -692,8 +752,9 @@ export const useApp = create<AppState>((set, get) => ({
     set({ mcpErrors: next });
   },
 
-  setRun(sessionId, patch) {
+  setRun(sessionId, patch, expectedRunId) {
     if (!sessionId) return;
+    if (expectedRunId && get().runs[sessionId]?.runId !== expectedRunId) return;
     const cur = get().runs[sessionId] ?? {
       running: false,
       text: '',
@@ -716,12 +777,7 @@ export const useApp = create<AppState>((set, get) => ({
   appendMessageTo(sessionId, m) {
     if (!sessionId) return;
     const list = [...listOf(get(), sessionId), m];
-    const update: Partial<AppState> = {
-      messagesBySession: { ...get().messagesBySession, [sessionId]: list },
-    };
-    if (sessionId === get().activeSessionId) update.messages = list;
-    set(update);
-    void persistMessagesFor(get, sessionId, list);
+    commitHistory(get, set, sessionId, list);
   },
 
   insertMessageBeforeIn(sessionId, beforeId, m) {
@@ -730,30 +786,20 @@ export const useApp = create<AppState>((set, get) => ({
     const idx = list.findIndex((x) => x.id === beforeId);
     // 找不到锚点就退回追加（宁可位置不完美，也不能丢消息）
     list.splice(idx < 0 ? list.length : idx, 0, m);
-    const update: Partial<AppState> = {
-      messagesBySession: { ...get().messagesBySession, [sessionId]: list },
-    };
-    if (sessionId === get().activeSessionId) update.messages = list;
-    set(update);
-    void persistMessagesFor(get, sessionId, list);
+    commitHistory(get, set, sessionId, list);
   },
 
-  updateLastAssistantIn(sessionId, patch) {
+  updateLastAssistantIn(sessionId, patch, assistantId) {
     if (!sessionId) return;
     const list = [...listOf(get(), sessionId)];
     for (let i = list.length - 1; i >= 0; i--) {
       const cur = list[i];
-      if (cur && cur.role === 'assistant') {
+      if (cur?.role === 'assistant' && (!assistantId || cur.id === assistantId)) {
         list[i] = { ...cur, ...patch };
-        break;
+        commitHistory(get, set, sessionId, list);
+        return;
       }
     }
-    const update: Partial<AppState> = {
-      messagesBySession: { ...get().messagesBySession, [sessionId]: list },
-    };
-    if (sessionId === get().activeSessionId) update.messages = list;
-    set(update);
-    void persistMessagesFor(get, sessionId, list);
   },
 
   appendMessage(m) {
@@ -770,30 +816,22 @@ export const useApp = create<AppState>((set, get) => ({
 
   setMessages(list) {
     const sid = get().activeSessionId;
-    const update: Partial<AppState> = { messages: list };
-    if (sid) {
-      update.messagesBySession = { ...get().messagesBySession, [sid]: list };
-    }
-    set(update);
-    if (sid) void persistMessagesFor(get, sid, list);
+    if (sid) commitHistory(get, set, sid, list);
+    else set({ messages: list });
   },
 
   deleteMessage(id) {
     const sid = get().activeSessionId;
     const messages = get().messages.filter((m) => m.id !== id);
-    const update: Partial<AppState> = { messages };
-    if (sid) update.messagesBySession = { ...get().messagesBySession, [sid]: messages };
-    set(update);
-    if (sid) void persistMessagesFor(get, sid, messages);
+    if (sid) commitHistory(get, set, sid, messages);
+    else set({ messages });
   },
 
   updateMessage(id, patch) {
     const sid = get().activeSessionId;
     const messages = get().messages.map((m) => (m.id === id ? { ...m, ...patch } : m));
-    const update: Partial<AppState> = { messages };
-    if (sid) update.messagesBySession = { ...get().messagesBySession, [sid]: messages };
-    set(update);
-    if (sid) void persistMessagesFor(get, sid, messages);
+    if (sid) commitHistory(get, set, sid, messages);
+    else set({ messages });
   },
 
   truncateFrom(id) {
@@ -801,10 +839,8 @@ export const useApp = create<AppState>((set, get) => ({
     const idx = get().messages.findIndex((m) => m.id === id);
     if (idx < 0) return;
     const messages = get().messages.slice(0, idx);
-    const update: Partial<AppState> = { messages };
-    if (sid) update.messagesBySession = { ...get().messagesBySession, [sid]: messages };
-    set(update);
-    if (sid) void persistMessagesFor(get, sid, messages);
+    if (sid) commitHistory(get, set, sid, messages);
+    else set({ messages });
   },
 
 
@@ -837,13 +873,14 @@ export const useApp = create<AppState>((set, get) => ({
         // 目录不存在时忽略
       }
 
+      if (get().activeWorkspaceId !== ws.id) return;
       set({
         skills: [...builtins, ...userSkills, ...wsSkills],
         builtinSkillNames: builtins.map((b) => b.name),
         userSkillNames: userSkills.map((u) => u.name),
       });
     } catch {
-      set({ skills: [] });
+      if (get().activeWorkspaceId === ws.id) set({ skills: [] });
     }
   },
 
@@ -915,12 +952,13 @@ export const useApp = create<AppState>((set, get) => ({
       set({ sessions });
       await saveSlot('sessions', sessions);
 
-      // 合并消息
-      const allMessages = await loadSlot<Record<string, Message[]>>('messages', {});
-      for (const [sid, list] of Object.entries(plan.newMessages)) {
-        allMessages[sid] = list;
-      }
-      await saveSlot('messages', allMessages);
+      // 会话及分支引用的归档一起恢复，后续写入也保留恢复的数据。
+      const history = { ...get().messagesBySession, ...plan.newMessages };
+      set({ messagesBySession: history });
+      messagesCache = { ...(messagesCache ?? history), ...plan.newMessages };
+      const snapshot = { ...messagesCache };
+      messagesWriteChain = messagesWriteChain.then(() => saveSlot('messages', snapshot));
+      await messagesWriteChain;
 
       const skippedNote =
         plan.skippedCount > 0 ? t('store.backupDoneSkipped', { n: plan.skippedCount }) : '';
@@ -991,7 +1029,7 @@ export const useApp = create<AppState>((set, get) => ({
  * - 界面能显示「已中断」，用户知道这条是断的，而不是自己记错了；
  * - 完全空、也没有任何工具卡的消息直接丢掉（一个空气泡没有任何信息量）。
  */
-export function recoverMessages(list: Message[]): Message[] {
+export function recoverMessages(list: Message[], frozen = new Set<string>()): Message[] {
   const out: Message[] = [];
   for (const m of list) {
     const stalledTool = (m.toolCalls ?? []).some((t) => t.result === undefined);
@@ -1001,7 +1039,7 @@ export function recoverMessages(list: Message[]): Message[] {
       !m.reasoning?.trim() &&
       !m.error &&
       !(m.toolCalls?.length ?? 0);
-    if (emptyAssistant) continue;
+    if (emptyAssistant && !frozen.has(versionOf(m))) continue;
     if (m.role === 'assistant' && !m.interrupted && stalledTool) {
       out.push({ ...m, interrupted: true });
       continue;
@@ -1033,14 +1071,23 @@ function listOf(state: AppState, sessionId: string): Message[] {
   return state.activeSessionId === sessionId ? state.messages : [];
 }
 
-async function persistMessagesFor(
-  _get: () => AppState,
-  sessionId: string,
-  messages: Message[],
-): Promise<void> {
-  if (!sessionId) return;
+function commitHistory(
+  get: () => AppState, set: (patch: Partial<AppState>) => void, sid: string, list: Message[],
+) {
+  const state = get();
+  const history = replaceHistory(state.sessions, state.messagesBySession, sid, list, uid);
+  set({
+    messagesBySession: history,
+    ...(sid === state.activeSessionId ? { messages: history[sid]! } : {}),
+  });
+  void persistMessagesFor(sid, history);
+}
+
+async function persistMessagesFor(sessionId: string, history: Record<string, Message[]>): Promise<void> {
   if (!messagesCache) messagesCache = await loadSlot<Record<string, Message[]>>('messages', {});
-  messagesCache[sessionId] = messages;
+  messagesCache[sessionId] = history[sessionId]!;
+  const key = archiveKey(sessionId);
+  if (history[key]) messagesCache[key] = history[key];
   const snapshot = { ...messagesCache };
   messagesWriteChain = messagesWriteChain
     .then(() => saveSlot('messages', snapshot))

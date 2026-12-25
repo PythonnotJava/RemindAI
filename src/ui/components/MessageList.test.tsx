@@ -26,6 +26,16 @@ const liveAssistant = {
   createdAt: '2026-01-01T00:00:00.000Z',
 };
 
+it('主请求还没返回时就显示助手占位和当前状态', () => {
+  const html = render({
+    messages: [{ ...liveAssistant, id: 'u1', role: 'user', content: '开始' }, liveAssistant],
+    phaseLabel: '准备中…', streamingText: '', streamingReasoning: '', running: true,
+  });
+  expect(html).toContain('class="msg assistant"');
+  expect(html).toContain('准备中…');
+  expect(html).not.toContain('正在整理历史上下文');
+});
+
 describe('用户消息的发送时间', () => {
   it.each([false, true])('使用发送时的本地时间，悬停显示日期（插入：%s）', (inserted) => {
     const createdAt = new Date(2026, 0, 2, 0, 5, 9).toISOString();

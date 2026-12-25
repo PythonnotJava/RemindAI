@@ -33,6 +33,8 @@ import {
   summarizeTextWithModel,
   type CompactResult,
 } from '@/agent/context';
+import { openSummary, clearSummary } from '@/state/session_summary';
+import { inheritedHistory } from '@/state/branches';
 import { renderBranchTranscript } from '@/agent/branch';
 import {
   decideContinuation,
@@ -47,12 +49,13 @@ import { embeddingConfigFrom } from '@/memory/embedding_card';
 import { exportConversation } from '@/core/export';
 import { captureConversation, saveImages, describeCaptureError } from '@/core/longshot';
 import { useT, translateExtendReason } from '@/ui/i18n';
-import { notify } from '@/core/system';
-import { createBuiltinRegistry } from '@/agent/tools';
+import { ensureNotifyPermission, notify } from '@/core/system';
+import { ChatTask, type Approval } from '@/state/chat_task';
 import { footprintOf as toolFootprint } from '@/agent/tool_conflict';
 import { autoTitle } from '@/core/title';
 import { buildContinuePrompt } from '@/core/continue_prompt';
 import { classifyLlmError } from '@/llm/error_text';
+import { cacheUsageLog } from '@/llm/cache_usage';
 import { setupMcp } from '@/agent/mcp_setup';
 import { ResourceLedger } from '@/agent/resources';
 import {
@@ -67,7 +70,6 @@ import { createImageTool } from '@/agent/image_tools';
 import type { ImageCard } from '@/image/gen';
 import { api, call } from '@/ui/api';
 import type {
-  AgentEvent,
   Message,
   ModelCard,
   Attachment,
@@ -195,62 +197,40 @@ export function ChatPage() {
   const streamingToolCalls = useApp((s) => s.streamingToolCalls);
   const sessionKbIds = useApp((s) => s.sessionKbIds);
   const t = useT();
-  const setRunning = useApp((s) => s.setRunning);
-  const setStreaming = useApp((s) => s.setStreaming);
   const setRun = useApp((s) => s.setRun);
   const appendMessageTo = useApp((s) => s.appendMessageTo);
   const insertMessageBeforeIn = useApp((s) => s.insertMessageBeforeIn);
   const updateLastAssistantIn = useApp((s) => s.updateLastAssistantIn);
   const createSession = useApp((s) => s.createSession);
   const createBranch = useApp((s) => s.createBranch);
-  /** 正在流式输出的会话（全局只有一个"当前视图"，但运行可以并行） */
-  const streamSidRef = useRef<string>('');
+  const tasks = useRef(new Map<string, ChatTask>());
+  const activeRun = useApp(s => activeSessionId ? s.runs[activeSessionId] : undefined);
+  const pendingApproval = activeRun?.approval;
+  const phaseLabel = pendingApproval ? t('ws.waitingApproval')
+    : activeRun?.phase === 'preparing' ? t('chat.preparing')
+    : activeRun?.phase === 'waiting' ? t('chat.waitingModel')
+    : activeRun?.phase === 'writing' ? t('chat.writing')
+    : activeRun?.phase === 'tools' ? t('chat.runningTools') : t('chat.thinking');
+  const budget = activeRun?.budget ?? null;
+  const budgetStopped = activeRun?.budgetStopped ?? false;
+  const runStartedAt = activeRun?.running ? activeRun.startedAt : null;
 
-  // 流式输出节流。
-  //
-  // setStreaming 走的是 zustand 全局 store，一次更新会重渲染整棵消息树，
-  // 其中流式那一段要走 react-markdown + remark-math + rehype-katex 全量解析。
-  // 推理流每秒几百个 token，按帧（60fps）节流仍然会把这套解析跑满 ——
-  // 表现就是「思考时鼠标一直转圈」。
-  //
-  // 改按时间节流（150ms）：渲染次数再降一个数量级，
-  // 视觉上仍然接近实时（人眼对 <200ms 的刷新不敏感）。
-  // 收尾时必须 flush，否则最后一段文字会卡在 pending 里不显示。
-  const streamTimer = useRef(0);
-  const streamPending = useRef<{ text: string; reasoning: string } | null>(null);
-
-  const flushStream = () => {
-    streamTimer.current = 0;
-    const pending = streamPending.current;
-    if (!pending) return;
-    const sid = streamSidRef.current;
-    if (sid) {
-      // 写到发起这次运行的会话；若它不在前台，界面上的 streamingText 不受影响
-      setRun(sid, { text: pending.text, reasoning: pending.reasoning });
-      if (sid === useApp.getState().activeSessionId) {
-        setStreaming(pending.text, pending.reasoning);
+  // 切换会话保留运行中的任务。删除会话或卸载宿主时才取消。
+  useEffect(() => {
+    const live = tasks.current;
+    const unsubscribe = useApp.subscribe((state, previous) => {
+      if (state.sessions === previous.sessions) return;
+      for (const [id, task] of live) {
+        if (!state.sessions.some(s => s.id === id)) task.controller.abort();
       }
-    } else {
-      setStreaming(pending.text, pending.reasoning);
-    }
-  };
+    });
+    return () => {
+      unsubscribe();
+      for (const task of live.values()) task.controller.abort();
+    };
+  }, []);
 
-  // 立刻把攒着的文本推出去，并取消待执行的定时器
-  const flushStreamNow = () => {
-    if (streamTimer.current) {
-      window.clearTimeout(streamTimer.current);
-      streamTimer.current = 0;
-    }
-    flushStream();
-  };
-
-  const scheduleStream = () => {
-    if (streamTimer.current) return;
-    streamTimer.current = window.setTimeout(flushStream, 150);
-  };
-  const appendMessage = useApp((s) => s.appendMessage);
   const renameSession = useApp((s) => s.renameSession);
-  const updateLastAssistant = useApp((s) => s.updateLastAssistant);
   const updateSettings = useApp((s) => s.updateSettings);
   const updateSession = useApp((s) => s.updateSession);
   const removeSkill = useApp((s) => s.removeSkill);
@@ -289,10 +269,10 @@ export function ChatPage() {
       else next.add(key);
     });
   /** 全部折叠：当前会话整段消息里能折的轮（不只当前这一页，加载更早露出来的也已折好） */
+  const foldKeys = useMemo(() => foldableTurnKeys(messages), [messages]);
   const foldAllTurns = () => {
-    const keys = foldableTurnKeys(messages);
     updateFoldedTurns((next) => {
-      for (const key of keys) next.add(key);
+      for (const key of foldKeys) next.add(key);
     });
   };
   /** 全部展开：当前会话所有根用户消息全部放开 */
@@ -303,80 +283,6 @@ export function ChatPage() {
       }
     });
 
-  /**
-   * 另起分支：先把当前对话整段压成「上下文摘要」（模型调用，几秒~几十秒），
-   * 再开一个继承这份摘要、但自己没有历史消息的新会话 —— 分支。
-   *
-   * 分支命名「分支 n」、不可删除；父对话删掉时分支一起删（见 store.deleteSession）。
-   * 摘要不放进消息列表，发请求时作为开头 system 注入（见 send 里的 inheritedSummary）。
-   */
-  const startBranch = useCallback(() => {
-    if (!session || !activeCard || messages.length === 0 || branchBusy) return;
-    setConfirmAsk({
-      title: t('chat.branchConfirmTitle'),
-      desc: t('chat.branchConfirmBody', { n: messages.length }),
-      confirmLabel: t('chat.branch'),
-      onConfirm: () => {
-        void (async () => {
-          setBranchBusy(true);
-          try {
-            const fidelity = settings.compactionFidelity ?? 'balanced';
-            const transcript = renderBranchTranscript(messages);
-            if (!transcript.trim()) {
-              toast('error', t('chat.branchEmpty'));
-              return;
-            }
-            const summary = await summarizeTextWithModel(
-              {
-                protocol: activeCard.protocol,
-                baseUrl: activeCard.baseUrl,
-                apiKey: activeCard.apiKey,
-                modelId: activeCard.modelId,
-              },
-              transcript,
-              fidelity,
-            );
-            const header =
-              `[分支继承的上下文摘要 · 来自「${session.title}」· 压缩 ${messages.length} 条消息]`;
-            const id = await createBranch(session.id, `${header}\n${summary}`);
-            if (id) {
-              logInfo('agent', `另起分支：${session.title} → 分支（继承摘要 ${summary.length} 字）`);
-              toast('success', t('chat.branchCreated'));
-            }
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            logError('agent', `另起分支失败：${msg}`);
-            toast('error', t('chat.branchFailed', { msg }));
-          } finally {
-            setBranchBusy(false);
-          }
-        })();
-      },
-    });
-  // 注意：session / activeCard 要到下面才声明（它们在 store 选择器之后、useMemo 里）。
-  // 这个回调只在点击时执行，闭包拿到的就是当次渲染的最新值；依赖数组里不提它们，
-  // 避免「used before declaration」，也避免把整个函数提前。
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    messages,
-    branchBusy,
-    settings.compactionFidelity,
-    createBranch,
-    toast,
-    t,
-  ]);
-
-  /** 本次会话内被「始终允许」的工具，不再逐次询问 */
-  // 「始终允许」持久化：以前是页面 state，刷新就丢 → 每次开应用都得重新点一遍。
-  const [alwaysAllow, setAlwaysAllow] = useState<Set<string>>(
-    () => new Set(settings.alwaysAllowTools ?? []),
-  );
-  // settings 是异步加载的：加载完/别处改了都要同步回来
-  useEffect(() => {
-    setAlwaysAllow(new Set(settings.alwaysAllowTools ?? []));
-  }, [settings.alwaysAllowTools]);
-  /** 本轮开始时间，用于思考计时 */
-  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
   const [elapsed, setElapsed] = useState(0);
   /** 错误横幅（比 toast 更持久，可复制） */
   /** 横幅剩余秒数，0 时自动关闭 */
@@ -397,41 +303,29 @@ export function ChatPage() {
     /** 可选：标题下方的说明正文 */
     desc?: string;
     confirmLabel?: string;
+    compressedBranch?: () => void;
     onConfirm: () => void;
   } | null>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
-  const [budget, setBudget] = useState<Extract<AgentEvent, { type: 'budget' }> | null>(null);
 
   // 输入区高度：null = 自动（内容撑多少算多少）。
   // 拖拽把手上移/下移后固定成像素值，长输入时能拉高看得更多。
   const [composerH, setComposerH] = useState<number | null>(null);
   const composerDrag = useRef<{ y: number; h: number } | null>(null);
-  const [budgetStopped, setBudgetStopped] = useState(false);
-  /** 每个会话一个中止器：A 的任务在跑时，B 的任务能各自停下 */
-  const abortsRef = useRef<Record<string, AbortController>>({});
-
-  // 手动模式下等待用户确认的工具调用。
-  // resolver 存在 ref 里是因为它不参与渲染，只用来在按钮点击时兑现 Promise。
   /** 发送前的拦截提示（如"还没选模型"），显示在输入框上方 */
   const [composeHint, setComposeHint] = useState<string | null>(null);
-  const [pendingApproval, setPendingApproval] = useState<{
-    callId: string;
-    name: string;
-    args: Record<string, unknown>;
-  } | null>(null);
-  const approvalResolver = useRef<((ok: boolean) => void) | null>(null);
-  const approvalDecision = useRef<boolean | null>(null);
-
-  const resolveApproval = useCallback((ok: boolean) => {
-    if (approvalResolver.current) {
-      approvalResolver.current(ok);
-      approvalResolver.current = null;
-    } else {
-      // resolver 还没注册，先把决定排队
-      approvalDecision.current = ok;
+  const resolveApproval = (request: Approval, allowed: boolean, remember = false) => {
+    const state = useApp.getState();
+    const sid = request.sessionId;
+    if (state.activeSessionId !== sid || state.runs[sid]?.approval !== request) return;
+    if (!tasks.current.get(sid)?.decide(request, allowed)) return;
+    if (allowed && remember) {
+      const grants = state.settings.toolGrantsBySession ?? {};
+      void updateSettings({ toolGrantsBySession: {
+        ...grants, [sid]: [...new Set([...(grants[sid] ?? []), request.name])],
+      } });
     }
-    setPendingApproval(null);
-  }, []);
+  };
 
   const workspace = workspaces.find((w) => w.id === activeWorkspaceId);
   const session = sessions.find((s) => s.id === activeSessionId);
@@ -444,7 +338,6 @@ export function ChatPage() {
     return modelCards.find((c) => c.isDefault) ?? modelCards[0];
   }, [session, modelCards]);
 
-  const registry = useMemo(() => createBuiltinRegistry(), []);
 
   // 画图：只在配了画图模型卡时注册，否则模型不知道有这个工具
   /**
@@ -468,16 +361,6 @@ export function ChatPage() {
       size: '1024x1024',
     };
   }, [modelCards, settings.imageModelCardId]);
-
-    useEffect(() => {
-    if (!drawCard || !workspace) return;
-    registry.register(
-      createImageTool({
-        card: drawCard,
-        workspacePath: workspace.path,
-      }),
-    );
-  }, [registry, drawCard, workspace]);
 
   // 任务进行中的插话队列：Agent 在跑时用户补充的内容先放这里，
   // loop 在下一轮请求前取走（不打断当前请求，像跟正在画画的人说话）。
@@ -508,16 +391,58 @@ export function ChatPage() {
    */
   const budgetAutoContinueRef = useRef<Record<string, number>>({});
 
-  // 压缩备忘：哪些消息已经并进摘要、摘要正文是什么。
-  //
-  // 为什么需要：每次发送都从完整 UI 历史重建 wire，
-  // 越过压缩线（窗口的 50%）之后如果不记住压过什么，每轮都会把同一批消息重新摘要一遍
-  // （多一次模型请求 + 一份全量 token）。
-  // 用消息 id 记录而不是下标：发送前会追加 user 消息、运行中会追加 assistant/tool，
-  // 下标会漂移，id 不会。
-  const contextMemo = useRef<
-    Record<string, { summary: string; droppedIds: Set<string>; fidelity: string }>
-  >({});
+  // 完整分支只保存引用。只有显式选择压缩分支才会调用摘要模型。
+  const startBranch = () => {
+    if (!session || branchBusy) return;
+    const parent = session;
+    const branch = async (compressed: boolean) => {
+      const state = useApp.getState();
+      if (state.activeSessionId !== parent.id) return;
+      setBranchBusy(true);
+      try {
+        const prefix = inheritedHistory(state.sessions, state.messagesBySession, parent.id);
+        const fidelity = state.settings.compactionFidelity ?? 'balanced';
+        let id: string | null;
+        if (compressed) {
+          if (!activeCard) return;
+          const transcript = [prefix.summary, renderBranchTranscript([...prefix.messages, ...state.messages])]
+            .filter(Boolean).join('\n\n');
+          if (!transcript.trim()) {
+            toast('error', t('chat.branchEmpty'));
+            return;
+          }
+          const summary = await summarizeTextWithModel(activeCard, transcript, fidelity);
+          id = await createBranch(parent.id, `[分支继承的上下文摘要 · 来自「${parent.title}」]\n${summary}`);
+        } else {
+          const cached = await openSummary(parent.id, [...prefix.messages, ...state.messages], fidelity);
+          const now = useApp.getState();
+          if (now.activeSessionId !== parent.id) return;
+          // 父会话正在输出时仍可分支，历史变化后让分支从最新的快照开始。
+          const memo = (now.messages === state.messages ? cached.memo : undefined) ?? parent.forkMemo;
+          id = await createBranch(parent.id, undefined, memo && {
+            summary: memo.summary, fidelity: memo.fidelity, droppedIds: [...memo.droppedIds],
+          });
+        }
+        if (id) {
+          logInfo('agent', compressed ? '已创建压缩分支' : '已创建完整历史分支，未调用摘要模型');
+          toast('success', t('chat.branchCreated'));
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        logError('agent', `另起分支失败：${msg}`);
+        toast('error', t('chat.branchFailed', { msg }));
+      } finally {
+        setBranchBusy(false);
+      }
+    };
+    setConfirmAsk({
+      title: t('chat.branchConfirmTitle'),
+      desc: t('chat.branchConfirmBody') + (running ? t('chat.branchRunning') : ''),
+      confirmLabel: t('chat.branchFull'),
+      onConfirm: () => void branch(false),
+      compressedBranch: () => void branch(true),
+    });
+  };
 
   // 内置 archify 技能的绝对路径：/archify-draw 要把这个路径写进提示词，
   // 用户的工作目录是任意位置，相对路径会解析到错的地方。
@@ -593,6 +518,9 @@ export function ChatPage() {
         '画图、系统探测都能同时跑；**同一个文件的读写/写写**、shell_exec 这类命令会排队等。',
         '要画 10 张图就一轮里发 8 个 generate_image、下一轮再补 2 个，不要一张一张发；',
         '要改几个互不相干的文件也一样，一轮里一起发，别一个个串着来。',
+        '搜索代码优先 fs_search，用 path 指定目录或文件、glob 过滤、max_results 限量。独立搜索分开并行，no_match 无需原样重试。',
+        'shell_exec 已在工作区根目录。Windows 下 rg 用目录加 -g "*.rs"，避免路径通配符、2>$null 和长串复合命令。',
+        'PowerShell 取前几行可用 Select-Object -First 15 -Wait。已有部分输出时先检查，再单独排查失败步骤。',
         '',
         '自己写完程序要自测（别只看"进程活着"就宣布成功）：',
         '- 后台启动：shell_exec_background（返回 job_id 和 pid）→ shell_job_info 看 PID / 是否还活着 →',
@@ -688,19 +616,18 @@ export function ChatPage() {
 
   // 把 UI 消息转成线协议消息。
   //
-  // tool 结果不落在 store 的消息里（界面只用卡片展示），所以这里按
-  // assistant(toolCalls) 的顺序从缓存回填。缓存里没有的（被账本释放了、
-  // 或者已经退出窗口）就不补 —— 缺口让模型按需重新调用。
+  // 当前会话优先用运行时缓存（包括已释放的工具结果）；继承历史按快照还原。
   const toWire = useCallback((list: Message[], sid: string): WireMessage[] => {
     const results = toolResultsRef.current[sid] ?? {};
     const out: WireMessage[] = [];
     for (const m of list) {
       if (m.role === 'tool') {
-        out.push({ role: 'tool', content: m.content, toolCallId: m.toolCallId });
+        out.push({ role: 'tool', content: m.content, toolCallId: m.toolCallId, sourceId: m.id });
         continue;
       }
       if (m.role === 'assistant' && m.toolCalls?.length) {
         out.push({
+          sourceId: m.id,
           role: 'assistant',
           content: m.content,
           toolCalls: m.toolCalls.map((tc) => ({
@@ -711,9 +638,10 @@ export function ChatPage() {
         });
         // 紧跟它的 tool 结果：协议要求成对且相邻
         for (const tc of m.toolCalls) {
-          const r = results[tc.id];
-          if (r) {
-            out.push({ role: 'tool', content: r.content, toolCallId: tc.id });
+          // 分支按消息中的历史版本回填，避免不同会话里同名调用 ID 互相覆盖。
+          const result = m.sessionId === sid ? (results[tc.id]?.content ?? tc.result) : tc.result;
+          if (result !== undefined) {
+            out.push({ role: 'tool', content: result, toolCallId: tc.id });
           } else {
             // 补一个占位结果。协议硬要求：assistant(tool_calls) 后面必须跟齐
             // 对应数量的 tool 消息，缺一个下一轮请求就直接被拒（"tool_calls must be
@@ -734,7 +662,7 @@ export function ChatPage() {
       // 空的 assistant 消息（还没产出就被打断 / 只有错误）对模型没有任何信息量，
       // 有些提供方还会直接拒空 content。跳过它，别把垃圾带进上下文。
       if (m.role === 'assistant' && !m.content.trim() && !m.toolCalls?.length) continue;
-      out.push({ role: m.role, content: m.content });
+      out.push({ role: m.role, content: m.content, sourceId: m.id });
     }
     return out;
   }, []);
@@ -774,11 +702,13 @@ export function ChatPage() {
           // 读不到就跳过这一项
         }
       }
+      const current = useApp.getState();
+      if (current.activeSessionId !== activeSessionId || current.activeWorkspaceId !== activeWorkspaceId) return;
       if (next.length > 0) setAttachments((a) => [...a, ...next]);
     } catch (e) {
       toast('error', e instanceof Error ? e.message : String(e));
     }
-  }, [t, toast]);
+  }, [t, toast, activeSessionId, activeWorkspaceId]);
 
   /**
    * 切换这次会话用的模型卡。
@@ -789,6 +719,7 @@ export function ChatPage() {
   /** 清空当前对话的消息（不动会话本身，标题保留） */
   const clearSession = useCallback(() => {
     if (!activeSessionId) return;
+    void clearSummary(activeSessionId);
     setMessages([]);
     toast('success', t('chat.cleared'));
   }, [activeSessionId, setMessages, toast, t]);
@@ -817,15 +748,10 @@ export function ChatPage() {
    * 不超时的话一小时前提过的那台会一直占着几千 token。
    */
   const mcpActiveRef = useRef<Record<string, ActivationMap>>({});
-  /** 工具名 → 服务器 id（每次装配时重建） */
-  const toolToServerRef = useRef<Record<string, string>>({});
   /**
    * 每个会话的工具结果（callId → 结果）。
    *
-   * 为什么要单独存：store 里的消息只有 user/assistant，tool 结果只活在
-   * 一次 runAgent 内部 —— 下一条用户消息里模型完全看不到上一轮的读取/检索
-   * 结果，只能重读或凭记忆编。这里把它留住，toWire 时按 assistant(toolCalls)
-   * 的顺序回填，历史才完整；成本由资源账本兜底（闲置就释放）。
+   * 运行中保留最新结果，资源释放只影响本会话的发送内容。
    */
   const toolResultsRef = useRef<
     Record<string, Record<string, { name: string; content: string; ok: boolean }>>
@@ -869,6 +795,7 @@ export function ChatPage() {
 
   // 思考计时：跑起来之后每秒刷新一次
   useEffect(() => {
+    setElapsed(runStartedAt === null ? 0 : Math.floor((Date.now() - runStartedAt) / 1000));
     if (runStartedAt === null) return;
     const timer = window.setInterval(() => {
       setElapsed(Math.floor((Date.now() - runStartedAt) / 1000));
@@ -880,7 +807,7 @@ export function ChatPage() {
   const pickCommand = useCallback(
     (cmd: SlashCommand) => {
       if (cmd.icon === 'clear') {
-        setMessages([]);
+        clearSession();
         setInput('');
         return;
       }
@@ -888,7 +815,7 @@ export function ChatPage() {
       // 发送时再展开成完整指令（和 V1 一致）。
       setInput(cmd.expand ? `${cmd.label} ` : cmd.template);
     },
-    [setMessages, setInput],
+    [clearSession, setInput],
   );
 
   /**
@@ -898,18 +825,22 @@ export function ChatPage() {
    * 直接把现有上下文（含出错那条 assistant 消息和它的工具卡）交给模型，
    * 末尾追一句"从断点继续"。区别见 continueRun()。
    */
-  const send = useCallback(
-    async (
-      overrideText?: string,
-      opts?: { continueFrom?: string; continueError?: string; auto?: boolean },
-    ) => {
+  async function send(
+    overrideText?: string,
+    opts?: {
+      continueFrom?: string;
+      continueError?: string;
+      auto?: boolean;
+      resume?: { sid: string; runId: string };
+    },
+  ): Promise<void> {
     const continuing = Boolean(opts?.continueFrom);
     let text = (overrideText ?? input).trim();
-    if (continuing) {
-      if (running) return;
-    } else if (!text || running) {
-      return;
-    }
+    if (!continuing && !text) return;
+    const origin = useApp.getState();
+    if (!opts?.resume && (origin.activeSessionId !== activeSessionId ||
+        origin.activeWorkspaceId !== activeWorkspaceId || origin.running)) return;
+    const files = opts?.auto || continuing ? [] : attachments;
     // 起标题要用用户原话，不是展开后的模板
     const rawForTitle = text;
 
@@ -945,16 +876,26 @@ export function ChatPage() {
       setComposeHint(t('chat.needWorkspace'));
       return;
     }
-    setComposeHint(null);
-
-    // 没有选中会话就直接发：自动建一个（否则消息不落盘、也没有标题）
-    let sid = activeSessionId;
-    if (!sid) {
-      await createSession(workspace.id);
-      sid = useApp.getState().activeSessionId;
+    if (!opts?.resume) {
+      setComposeHint(null);
+      if (origin.settings.notifyOnBlur && document.hasFocus()) void ensureNotifyPermission();
     }
-    if (!sid) return;
-    streamSidRef.current = sid;
+
+    // 即使创建会话期间切换了工作区，也只写入实际创建的会话。
+    const sid = opts?.resume?.sid ?? activeSessionId ?? await createSession(workspace.id);
+    const state = useApp.getState();
+    const owner = state.sessions.find(s => s.id === sid);
+    if (!owner || owner.workspaceId !== workspace.id || tasks.current.has(sid) || state.runs[sid]?.running) return;
+    if (opts?.resume && state.runs[sid]?.runId !== opts.resume.runId) return;
+    const history = state.messagesBySession[sid] ?? (state.activeSessionId === sid ? state.messages : []);
+    if (opts?.resume && !history.some(m => m.id === opts.resume?.runId)) return;
+    let prefix: ReturnType<typeof inheritedHistory>;
+    try {
+      prefix = inheritedHistory(state.sessions, state.messagesBySession, sid);
+    } catch (e) {
+      toast('error', t('chat.branchFailed', { msg: e instanceof Error ? e.message : String(e) }));
+      return;
+    }
     // 用户自己发起的消息 → 「预算用尽后自动继续」的连续计数清零
     // （auto=true 是我们自己为了无人值守续的，不算用户动手）
     if (!continuing && !opts?.auto) budgetAutoContinueRef.current[sid] = 0;
@@ -964,41 +905,44 @@ export function ChatPage() {
       ? null
       : {
           id: uid(),
-          sessionId: activeSessionId ?? '',
+          sessionId: sid,
           role: 'user',
           content: text,
           createdAt: new Date().toISOString(),
-          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(files.length > 0 ? { attachments: files } : {}),
         };
     // 第一条消息：如果标题还是默认的「新对话」，按内容起一个
-    if (!continuing && activeSessionId && messages.length === 0) {
+    if (!continuing && !owner.parentId && history.length === 0) {
       const title = autoTitle(rawForTitle, {
         fallback: t('store.newSession'),
       });
       if (title && title !== t('store.newSession')) {
-        renameSession(activeSessionId, title);
+        renameSession(sid, title);
       }
     }
 
     if (userMsg) appendMessageTo(sid, userMsg);
-    if (!overrideText && !continuing) {
+    if (!overrideText && !continuing && state.activeSessionId === sid) {
       setInput('');
       setAttachments([]);
     }
     if (continuing) toast('info', t('chat.continueStarted'));
-    setBudgetStopped(false);
-    setRunStartedAt(Date.now());
-    setElapsed(0);
-    setRun(sid, { running: true, text: '', reasoning: '', startedAt: Date.now() });
-    flushStreamNow();
-    setRun(sid, { text: '', reasoning: '' });
-
-    const controller = new AbortController();
-    abortsRef.current[sid] = controller;
     const assistantId = uid();
+    const task = new ChatTask(sid, assistantId, workspace.path, patch => setRun(sid, patch, assistantId));
+    const { controller, registry } = task;
+    tasks.current.set(sid, task);
+    setRun(sid, {
+      runId: assistantId, running: true, phase: 'preparing', startedAt: Date.now(), text: '', reasoning: '',
+      approval: null, toolCalls: [], budget: null, budgetStopped: false,
+    });
+    const patchAssistant = (patch: Partial<Message>) => {
+      if (useApp.getState().runs[sid]?.runId === assistantId) {
+        updateLastAssistantIn(sid, patch, assistantId);
+      }
+    };
     appendMessageTo(sid, {
       id: assistantId,
-      sessionId: activeSessionId ?? '',
+      sessionId: sid,
       role: 'assistant',
       content: '',
       createdAt: new Date().toISOString(),
@@ -1025,375 +969,338 @@ export function ChatPage() {
         ok: t.ok,
       }));
 
-    // 子 Agent 工具：让主 Agent 能自己决定要不要并行调研。
-    // 它复用同一个 registry，但只暴露只读工具给子 Agent。
-    const readonlyToolDefs = registry
-      .definitions()
-      .filter((d) => SUBAGENT_READONLY_TOOLS.includes(d.name as never));
-    const subAgentTool = createSubAgentTool({
-      config: {
+    let roundsSoFar = 0;
+    let lastRunHadToolCalls = false;
+    let doneReason: StopReason | null = null;
+    let budgetStoppedNow = false;
+    try {
+      if (drawCard) registry.register(createImageTool({ card: drawCard, workspacePath: task.workspacePath }));
+
+      // 子 Agent 工具：让主 Agent 能自己决定要不要并行调研。
+      // 它复用同一个 registry，但只暴露只读工具给子 Agent。
+      const readonlyToolDefs = registry
+        .definitions()
+        .filter((d) => SUBAGENT_READONLY_TOOLS.includes(d.name as never));
+      const subAgentTool = createSubAgentTool({
+        config: {
+          protocol: activeCard.protocol,
+          baseUrl: activeCard.baseUrl,
+          apiKey: activeCard.apiKey,
+          modelId: activeCard.modelId,
+          maxOutputTokens: activeCard.maxOutputTokens || 8192,
+          contextWindow: activeCard.contextWindow || 128_000,
+        },
+        readonlyTools: readonlyToolDefs,
+        executeReadonlyTool: async (name, args, signal) => {
+          const res = await task.execute(name, args, signal);
+          return { ok: res.ok, content: res.content };
+        },
+      });
+      // 注册到本次 run 的可用工具里
+      registry.register(subAgentTool);
+
+      // 按当前配置装配动态工具：记忆 / 知识库 / 搜索 / MCP。
+      // 未配置的能力不会注册，避免模型看到必然失败的工具。
+      // 动态资源：每个会话一份账本、一份 MCP 激活集合
+      const sessionKey = sid;
+      const ledger = ledgerOf(sessionKey);
+      const turnBase = turnRef.current[sessionKey] ?? 0;
+
+      // 闲置超时：连着几轮没用到就卸下，别让旧服务器的 schema 一直占着
+      {
+        const cur = mcpActiveOf(sessionKey);
+        const pruned = pruneIdleServers(cur, turnBase, DEFAULT_MCP_IDLE_TURNS);
+        if (pruned.released.length > 0) {
+          mcpActiveRef.current[sessionKey] = pruned.map;
+          const names = pruned.released.map(
+            (id) => settings.mcpServers?.find((m) => m.id === id)?.name ?? id,
+          );
+          logInfo(
+            'mcp',
+            `闲置 ${DEFAULT_MCP_IDLE_TURNS} 轮，卸下 MCP：${names.join('、')}`,
+          );
+          toast('info', t('chat.mcpIdleReleased', { names: names.join('、') }));
+        }
+      }
+      const activeServers = new Set(Object.keys(mcpActiveOf(sessionKey)));
+
+      const dynamicTools = buildDynamicTools({
+        // 记忆工具**不再依赖嵌入模型**：没配嵌入卡也能用（走关键词召回兜底）。
+        // 之前这里判了 embeddingCfg，没配嵌入时 memory_store/memory_recall 干脆不注册，
+        // 模型连工具都看不到 —— 整条长期记忆静默失效。
+        memory: {
+          scope: memoryScope(workspace.id),
+          embedding: embeddingCfg,
+          storeEnabled: settings.embedding.memoryStore,
+          recallEnabled: settings.embedding.memoryRecall,
+          quotaMB: settings.embedding.memoryQuotaMB ?? 2048,
+          // 让记住的内容能回溯到是哪句话导致的
+          sourceQuestion: text,
+        },
+        kb:
+          embeddingCfg && kbIds.length > 0
+            ? { kbIds, embedding: embeddingCfg }
+            : undefined,
+        search: { config: settings.search, count: settings.searchCount },
+        ledger,
+        turn: () => turnBase + (turnRef.current[sessionKey] ?? 0),
+      });
+      for (const t of dynamicTools) registry.register(t);
+
+      // ── MCP：全局共享，但按需引入 ──
+      // 装配逻辑在 @/agent/mcp_setup，在线访客也调它，避免两份走样。
+      // 工具链：只用现成快照，发消息时绝不触发探测。
+      //
+      // 探测要起 19 个进程，为了省点性能改成「用户点按钮才检测」。
+      // 快照来自上次检测（持久化在存储槽里）；一次都没测过时提示词里就没有
+      // 这段，模型会自己调用 env_probe（那是一次显式调用，不是后台轮询）。
+      //
+      // 运行开始时获取当前工具链快照。
+      const probeSnapshot = useApp.getState().toolchain;
+
+      // 每次发送都问一次后端：用户在 MCP 页刚连上的服务器，
+      // 不该等到重启才进上下文（挂载时缓存的那份会过期）。
+      let liveMcpIds = mcpConnected;
+      try {
+        const ids = await call<string[]>('mcp_connected_ids');
+        if (Array.isArray(ids)) liveMcpIds = ids;
+      } catch {
+        /* 取不到就用上次的 */
+      }
+      const mcpSetup = await setupMcp({
+        connectedIds: liveMcpIds,
+        servers: settings.mcpServers,
+        registry,
+        activeServers,
+        // 模型主动激活时记下轮次（闲置超时按它算）
+        onActivate: (serverId: string) => {
+          mcpActiveRef.current[sessionKey] = activateServer(
+            mcpActiveOf(sessionKey),
+            serverId,
+            turnRef.current[sessionKey] ?? turnBase,
+          );
+          activeServers.add(serverId);
+        },
+      });
+      const toolToServer = buildToolToServer(mcpSetup.conns, mcpSetup.exposedNames);
+      const mcpCatalog = mcpSetup.catalog;
+
+      // 注入数量记一条日志：模型说"不知道本机有什么"时，先看这里是不是 0
+      logInfo(
+        'chat',
+        `工具链注入：${probeSnapshot.filter((p) => p.found).length}/${probeSnapshot.length} 项`,
+      );
+
+      /**
+       * MCP 激活成本：schema 在 tools 数组里，不在消息里，账本看不到，
+       * 这里估一个值塞进账本块，模型才知道「激活一台服务器要付多少」。
+       */
+      const mcpExtra = (): string[] => {
+        if (activeServers.size === 0) return [];
+        const lines: string[] = [];
+        let total = 0;
+        for (const id of activeServers) {
+          const tools = mcpSetup.conns.find((c) => c.serverId === id)?.tools ?? [];
+          const tokens = estimateMessagesTokens([
+            { role: 'user', content: JSON.stringify(tools) },
+          ]);
+          total += tokens;
+          const name = settings.mcpServers?.find((m) => m.id === id)?.name ?? id;
+          lines.push(`- MCP「${name}」${tools.length} 个工具（约 ${tokens} tok，会话级激活）`);
+        }
+        if (total > 0) {
+          lines.unshift(`## 已激活的 MCP 服务器（约 ${total} tok，计入工具定义）`);
+          lines.push(
+            '不再需要时可以用 resource_release 传入服务器名，从下一步起卸下它的工具。',
+          );
+        }
+        return lines;
+      };
+
+      const fidelityNow = settings.compactionFidelity ?? 'balanced';
+      const prior = [...prefix.messages, ...history];
+      const cache = await openSummary(sid, prior, fidelityNow);
+      if (controller.signal.aborted) return;
+      const memo = cache.memo ?? (owner.forkMemo?.fidelity === fidelityNow ? owner.forkMemo : undefined);
+      const covered = new Set(memo?.droppedIds ?? []);
+      if (memo) logInfo('agent', '[' + sid + '] 复用已校验的摘要，跳过 ' + covered.size + ' 条历史消息');
+      const config: AgentConfig = {
+        onRequestStart: () => task.setPhase('waiting'),
         protocol: activeCard.protocol,
         baseUrl: activeCard.baseUrl,
         apiKey: activeCard.apiKey,
         modelId: activeCard.modelId,
         maxOutputTokens: activeCard.maxOutputTokens || 8192,
+        systemPrompt: buildSystemPrompt(workspace, skills, mcpCatalog, probeSnapshot),
+        tools: registry.definitions(),
+        // 运行中激活 MCP 后，下一轮要能看到新工具
+        getTools: () => registry.definitions(),
         contextWindow: activeCard.contextWindow || 128_000,
-      },
-      readonlyTools: readonlyToolDefs,
-      executeReadonlyTool: async (name, args, signal) => {
-        const res = await registry.execute(name, args, {
-          workspacePath: workspace.path,
-          sessionId: activeSessionId ?? '',
-          signal,
-        });
-        return { ok: res.ok, content: res.content };
-      },
-    });
-    // 注册到本次 run 的可用工具里
-    registry.register(subAgentTool);
-
-    // 按当前配置装配动态工具：记忆 / 知识库 / 搜索 / MCP。
-    // 未配置的能力不会注册，避免模型看到必然失败的工具。
-    // 动态资源：每个会话一份账本、一份 MCP 激活集合
-    const sessionKey = activeSessionId ?? 'draft';
-    const ledger = ledgerOf(sessionKey);
-    const turnBase = turnRef.current[sessionKey] ?? 0;
-
-    // 闲置超时：连着几轮没用到就卸下，别让旧服务器的 schema 一直占着
-    {
-      const cur = mcpActiveOf(sessionKey);
-      const pruned = pruneIdleServers(cur, turnBase, DEFAULT_MCP_IDLE_TURNS);
-      if (pruned.released.length > 0) {
-        mcpActiveRef.current[sessionKey] = pruned.map;
-        const names = pruned.released.map(
-          (id) => settings.mcpServers?.find((m) => m.id === id)?.name ?? id,
-        );
-        logInfo(
-          'mcp',
-          `闲置 ${DEFAULT_MCP_IDLE_TURNS} 轮，卸下 MCP：${names.join('、')}`,
-        );
-        toast('info', t('chat.mcpIdleReleased', { names: names.join('、') }));
-      }
-    }
-    const activeServers = new Set(Object.keys(mcpActiveOf(sessionKey)));
-
-    const dynamicTools = buildDynamicTools({
-      // 记忆工具**不再依赖嵌入模型**：没配嵌入卡也能用（走关键词召回兜底）。
-      // 之前这里判了 embeddingCfg，没配嵌入时 memory_store/memory_recall 干脆不注册，
-      // 模型连工具都看不到 —— 整条长期记忆静默失效。
-      memory: {
-        scope: memoryScope(activeWorkspaceId ?? ''),
-        embedding: embeddingCfg,
-        storeEnabled: settings.embedding.memoryStore,
-        recallEnabled: settings.embedding.memoryRecall,
-        quotaMB: settings.embedding.memoryQuotaMB ?? 2048,
-        // 让记住的内容能回溯到是哪句话导致的
-        sourceQuestion: text,
-      },
-      kb:
-        embeddingCfg && kbIds.length > 0
-          ? { kbIds, embedding: embeddingCfg }
-          : undefined,
-      search: { config: settings.search, count: settings.searchCount },
-      ledger,
-      turn: () => turnBase + (turnRef.current[sessionKey] ?? 0),
-    });
-    for (const t of dynamicTools) registry.register(t);
-
-    // ── MCP：全局共享，但按需引入 ──
-    // 装配逻辑在 @/agent/mcp_setup，在线访客也调它，避免两份走样。
-    // 工具链：只用现成快照，发消息时绝不触发探测。
-    //
-    // 探测要起 19 个进程，为了省点性能改成「用户点按钮才检测」。
-    // 快照来自上次检测（持久化在存储槽里）；一次都没测过时提示词里就没有
-    // 这段，模型会自己调用 env_probe（那是一次显式调用，不是后台轮询）。
-    //
-    // 必须用 getState() 现读：send 是个 useCallback，闭包里的 toolchain
-    // 是它创建那一帧的值（启动时为空），用户点了检测也传不进来。
-    const probeSnapshot = useApp.getState().toolchain;
-
-    // 每次发送都问一次后端：用户在 MCP 页刚连上的服务器，
-    // 不该等到重启才进上下文（挂载时缓存的那份会过期）。
-    let liveMcpIds = mcpConnected;
-    try {
-      const ids = await call<string[]>('mcp_connected_ids');
-      if (Array.isArray(ids)) liveMcpIds = ids;
-    } catch {
-      /* 取不到就用上次的 */
-    }
-    const mcpSetup = await setupMcp({
-      connectedIds: liveMcpIds,
-      servers: settings.mcpServers,
-      registry,
-      activeServers,
-      // 模型主动激活时记下轮次（闲置超时按它算）
-      onActivate: (serverId: string) => {
-        mcpActiveRef.current[sessionKey] = activateServer(
-          mcpActiveOf(sessionKey),
-          serverId,
-          turnRef.current[sessionKey] ?? turnBase,
-        );
-        activeServers.add(serverId);
-      },
-    });
-    toolToServerRef.current = buildToolToServer(mcpSetup.conns, mcpSetup.exposedNames);
-    const mcpCatalog = mcpSetup.catalog;
-
-    // 注入数量记一条日志：模型说"不知道本机有什么"时，先看这里是不是 0
-    logInfo(
-      'chat',
-      `工具链注入：${probeSnapshot.filter((p) => p.found).length}/${probeSnapshot.length} 项`,
-    );
-
-    /**
-     * MCP 激活成本：schema 在 tools 数组里，不在消息里，账本看不到，
-     * 这里估一个值塞进账本块，模型才知道「激活一台服务器要付多少」。
-     */
-    const mcpExtra = (): string[] => {
-      if (activeServers.size === 0) return [];
-      const lines: string[] = [];
-      let total = 0;
-      for (const id of activeServers) {
-        const tools = mcpSetup.conns.find((c) => c.serverId === id)?.tools ?? [];
-        const tokens = estimateMessagesTokens([
-          { role: 'user', content: JSON.stringify(tools) },
-        ]);
-        total += tokens;
-        const name = settings.mcpServers?.find((m) => m.id === id)?.name ?? id;
-        lines.push(`- MCP「${name}」${tools.length} 个工具（约 ${tokens} tok，会话级激活）`);
-      }
-      if (total > 0) {
-        lines.unshift(`## 已激活的 MCP 服务器（约 ${total} tok，计入工具定义）`);
-        lines.push(
-          '不再需要时可以用 resource_release 传入服务器名，从下一步起卸下它的工具。',
-        );
-      }
-      return lines;
-    };
-
-    const config: AgentConfig = {
-      protocol: activeCard.protocol,
-      baseUrl: activeCard.baseUrl,
-      apiKey: activeCard.apiKey,
-      modelId: activeCard.modelId,
-      maxOutputTokens: activeCard.maxOutputTokens || 8192,
-      systemPrompt: buildSystemPrompt(workspace, skills, mcpCatalog, probeSnapshot),
-      tools: registry.definitions(),
-      // 运行中激活 MCP 后，下一轮要能看到新工具
-      getTools: () => registry.definitions(),
-      contextWindow: activeCard.contextWindow || 128_000,
-      // 模型卡勾了「支持图片」才把截图真的送进上下文（见 loop.ts / llm/*.ts）
-      acceptsImages: activeCard.vision === true,
-      // 动态资源：账本 + MCP 成本行 + 跨消息的轮次基准
-      ledger,
-      turnBase,
-      // 释放要落到缓存上，否则下一条消息回填时又变回全文
-      onEvict: (callId: string, text: string) => {
-        const bag = toolResultsRef.current[sessionKey];
-        if (bag && bag[callId]) bag[callId] = { ...bag[callId]!, content: text };
-      },
-      resourceExtra: mcpExtra,
-      // 记录本次请求的固定成本（系统提示词 + 工具 schema），
-      // 便于回答「新建会话一句话要付多少 token」这类问题
-      ...(() => {
-        try {
-          const sysTokens = estimateMessagesTokens([
-            { role: 'system', content: buildSystemPrompt(workspace, skills, mcpCatalog, probeSnapshot) },
-          ]);
-          const toolsJson = JSON.stringify(registry.definitions());
-          log('debug', 'agent', `上下文基线：系统提示 ~${sysTokens} tok + 工具 ${registry.definitions().length} 个 ~${estimateText(toolsJson)} tok`);
-        } catch {
-          /* 只做统计，失败不影响发送 */
-        }
-        return {};
-      })(),
-      // 上下文压缩：超过窗口 50%（COMPACT_TRIGGER_RATIO）时，把更早的消息压成摘要。
-      // 保留多少原文由设置里的「保真挡位」决定。
-      compact: async (msgs, targetTokens): Promise<CompactResult> => {
-        const fidelity = settings.compactionFidelity ?? 'balanced';
-        const res = await compactMessages(msgs, {
-          fidelity,
-          targetTokens,
-          summarize: (head, fid) =>
-            summarizeWithModel(
-              {
-                protocol: activeCard.protocol,
-                baseUrl: activeCard.baseUrl,
-                apiKey: activeCard.apiKey,
-                modelId: activeCard.modelId,
-              },
-              head,
-              fid,
-              controller.signal,
-            ),
-        });
-        // 摘要里保留一行「本次读过哪些技能 / 激活过哪些 MCP」，
-        // 否则压缩之后模型不知道自己曾经知道什么，要么重复读要么以为没有。
-        {
+        // 模型卡勾了「支持图片」才把截图真的送进上下文（见 loop.ts / llm/*.ts）
+        acceptsImages: activeCard.vision === true,
+        // 动态资源：账本 + MCP 成本行 + 跨消息的轮次基准
+        ledger,
+        turnBase,
+        // 释放要落到缓存上，否则下一条消息回填时又变回全文
+        onEvict: (callId: string, text: string) => {
+          const bag = toolResultsRef.current[sessionKey];
+          if (bag && bag[callId]) bag[callId] = { ...bag[callId]!, content: text };
+        },
+        resourceExtra: mcpExtra,
+        // 记录本次请求的固定成本（系统提示词 + 工具 schema），
+        // 便于回答「新建会话一句话要付多少 token」这类问题
+        ...(() => {
+          try {
+            const sysTokens = estimateMessagesTokens([
+              { role: 'system', content: buildSystemPrompt(workspace, skills, mcpCatalog, probeSnapshot) },
+            ]);
+            const toolsJson = JSON.stringify(registry.definitions());
+            log('debug', 'agent', `上下文基线：系统提示 ~${sysTokens} tok + 工具 ${registry.definitions().length} 个 ~${estimateText(toolsJson)} tok`);
+          } catch {
+            /* 只做统计，失败不影响发送 */
+          }
+          return {};
+        })(),
+        // 上下文压缩：超过窗口 50%（COMPACT_TRIGGER_RATIO）时，把更早的消息压成摘要。
+        // 保留多少原文由设置里的「保真挡位」决定。
+        compact: async (msgs, targetTokens): Promise<CompactResult> => {
+          task.setPhase('preparing');
+          const fidelity = settings.compactionFidelity ?? 'balanced';
+          const res = await compactMessages(msgs, {
+            fidelity,
+            incremental: true,
+            targetTokens,
+            summarize: (head, fid) =>
+              summarizeWithModel(
+                {
+                  protocol: activeCard.protocol,
+                  baseUrl: activeCard.baseUrl,
+                  apiKey: activeCard.apiKey,
+                  modelId: activeCard.modelId,
+                  contextWindow: activeCard.contextWindow,
+                  maxOutputTokens: activeCard.maxOutputTokens,
+                },
+                head,
+                fid,
+                controller.signal,
+                cache,
+              ),
+          });
+          // 摘要里保留一行「本次读过哪些技能 / 激活过哪些 MCP」，
+          // 否则压缩之后模型不知道自己曾经知道什么，要么重复读要么以为没有。
+          {
+            const summaryMsg = res.messages.find(
+              (m) => m.role === 'system' && (m.content ?? '').startsWith('[上下文摘要'),
+            );
+            const loaded = ledger.snapshot().filter((e) => e.state === 'loaded');
+            if (res.dropped > 0 && summaryMsg && loaded.length > 0) {
+              const names = [...new Set(loaded.map((e) => e.label))].slice(0, 10).join('、');
+              summaryMsg.content += `\n\n[压缩时仍占用上下文的重型内容] ${names}（需要时重新读取）`;
+            }
+          }
+          logInfo(
+            'agent',
+            `[${sid}] 上下文压缩（${fidelity}）：${res.dropped} 条并进摘要，约 ${res.before} → ${res.after} tokens`,
+          );
+          // 一条 UI 消息可能展开成多条工具结果，只缓存确实进入摘要的原消息 ID。
           const summaryMsg = res.messages.find(
             (m) => m.role === 'system' && (m.content ?? '').startsWith('[上下文摘要'),
           );
-          const loaded = ledger.snapshot().filter((e) => e.state === 'loaded');
-          if (summaryMsg && loaded.length > 0) {
-            const names = [...new Set(loaded.map((e) => e.label))].slice(0, 10).join('、');
-            summaryMsg.content += `\n\n[压缩时仍占用上下文的重型内容] ${names}（需要时重新读取）`;
+          if (summaryMsg && res.dropped > 0) {
+            const ids = new Set(res.summarizedIds);
+            // 只提交发送前已经落入历史的消息，不把本轮临时工具消息当作完整历史。
+            const added = prior.filter(m => ids.has(m.id));
+            if (added.length && !controller.signal.aborted && !summaryMsg.content.includes('（摘要过长，已截断）')) {
+              for (const m of added) covered.add(m.id);
+              await cache.commit({ summary: summaryMsg.content, droppedIds: [...covered], fidelity });
+            }
           }
-        }
-        logInfo(
-          'agent',
-          `上下文压缩（${fidelity}）：${res.dropped} 条并进摘要，约 ${res.before} → ${res.after} tokens`,
-        );
-        // 记录：UI 历史里前 res.dropped 条已经进摘要（compactMessages 只在
-        // 去掉开头 system 之后按顺序摘要，所以和 UI 顺序一一对应）
-        const summaryMsg = res.messages.find(
-          (m) => m.role === 'system' && (m.content ?? '').startsWith('[上下文摘要'),
-        );
-        if (summaryMsg) {
-          const sid = streamSidRef.current || (activeSessionId ?? '');
-          const prev = contextMemo.current[sid];
-          const ids = prev && prev.fidelity === fidelity ? prev.droppedIds : new Set<string>();
-          for (const m of messages.slice(0, res.dropped)) ids.add(m.id);
-          contextMemo.current[sid] = {
-            summary: summaryMsg.content,
-            droppedIds: ids,
-            fidelity,
+          return res;
+        },
+        // token 预算取模型卡声明的上下文窗口 —— 之前用的是独立的
+        // settings.loopMaxTokens（硬编码 128k），跟模型卡的 1M 完全脱节，
+        // 用户看到「128.0k」会以为配错了。
+        budget: {
+          maxTurns: settings.loopMaxTurns,
+          maxToolCalls: settings.loopMaxToolCalls,
+          maxTokens: settings.loopMaxTokens,
+        },
+        // 手动模式下，写/删/执行这类工具必须先问用户
+        needsApproval: (name) =>
+          isManual && registry.requiresApproval(name) &&
+          !useApp.getState().settings.toolGrantsBySession?.[sid]?.includes(name),
+        // 同轮并发按「资源冲突」调度：不冲突就能一起跑（写不同文件也行），
+        // 撞上同一个资源的写/读才排队；shell 这类黑盒独占。
+        footprintOf: (name, args) => toolFootprint(name, args, workspace.path),
+        toolConcurrency: 8,
+        requestApproval: (callId, name, args) => task.requestApproval(callId, name, args),
+        executeTool: async (name, args, signal) => {
+          const res = await task.execute(name, args, signal);
+          // images：工具产出的图（截图/生成图），模型支持图片时 loop 才会送进上下文
+          return {
+            ok: res.ok,
+            content: res.content,
+            ...(res.images?.length ? { images: res.images } : {}),
           };
-        }
-        return res;
-      },
-      // token 预算取模型卡声明的上下文窗口 —— 之前用的是独立的
-      // settings.loopMaxTokens（硬编码 128k），跟模型卡的 1M 完全脱节，
-      // 用户看到「128.0k」会以为配错了。
-      budget: {
-        maxTurns: settings.loopMaxTurns,
-        maxToolCalls: settings.loopMaxToolCalls,
-        maxTokens: settings.loopMaxTokens,
-      },
-      // 手动模式下，写/删/执行这类工具必须先问用户
-      needsApproval: (name) =>
-        isManual && registry.requiresApproval(name) && !alwaysAllow.has(name),
-      // 同轮并发按「资源冲突」调度：不冲突就能一起跑（写不同文件也行），
-      // 撞上同一个资源的写/读才排队；shell 这类黑盒独占。
-      footprintOf: (name, args) => toolFootprint(name, args, workspace.path),
-      toolConcurrency: 8,
-      requestApproval: (_callId, _name, _args) =>
-        new Promise<boolean>((resolve) => {
-          // 用户可能在 resolver 注册之前就点了（事件与注册之间有一次重渲染），
-          // 用 approvalDecision 把决定先存下来，避免吞掉点击。
-          if (approvalDecision.current !== null) {
-            const queued = approvalDecision.current;
-            approvalDecision.current = null;
-            resolve(queued);
-            return;
-          }
-          approvalResolver.current = resolve;
-        }),
-      executeTool: async (name, args, signal) => {
-        const res = await registry.execute(name, args, {
-          workspacePath: workspace.path,
-          sessionId: activeSessionId ?? '',
-          signal,
-        });
-        // images：工具产出的图（截图/生成图），模型支持图片时 loop 才会送进上下文
-        return {
-          ok: res.ok,
-          content: res.content,
-          ...(res.images?.length ? { images: res.images } : {}),
-        };
-      },
-    };
+        },
+      };
 
-    // 附件内容拼进用户消息：模型看到的是「正文 + 文件内容」，
-    // 而消息气泡里只显示附件 chip，不重复展示一大段文本。
-    let wireText = text;
-    if (!continuing && attachments.length > 0) {
-      const blocks = await Promise.all(
-        attachments.map(async (a) => {
-          try {
-            const body = await api.readAbsolute(a.path, 200_000);
-            return `### ${a.name}\n\`\`\`\n${body}\n\`\`\``;
-          } catch (e) {
-            return `### ${a.name}\n（读取失败：${e instanceof Error ? e.message : String(e)}）`;
-          }
-        }),
-      );
-      wireText = `${text}\n\n## 附件内容\n\n${blocks.join('\n\n')}`;
-    }
-
-    // 「继续」：历史里已经有全部上下文（含中断那条 assistant + 它的工具结果），
-    // 不再追加可见的用户消息，只在末尾补一条"接着干"的提示。
-    const wireList: Message[] = userMsg
-      ? [...messages, { ...userMsg, content: wireText }]
-      : [...messages];
-    let wire = toWire(wireList, sessionKey);
-
-    // 已经并进摘要的消息不再重复发送
-    const memoState = contextMemo.current[sid];
-    const fidelityNow = settings.compactionFidelity ?? 'balanced';
-    if (memoState && memoState.fidelity === fidelityNow) {
-      wire = [
-        { role: 'system', content: memoState.summary },
-        ...toWire(
-          wireList.filter((m) => !memoState.droppedIds.has(m.id)),
-          sessionKey,
-        ),
-      ];
-    } else if (memoState) {
-      // 改挡位：这个会话的旧摘要作废（别的会话不受影响）
-      delete contextMemo.current[sid];
-    }
-
-    if (continuing) {
-      wire = [...wire, { role: 'user', content: buildContinuePrompt(opts?.continueError) }];
-    }
-
-    // 分支会话：把从父对话继承来的上下文摘要作为开头 system 消息注入。
-    // 它不在 messages 里（界面不会把它当一条回答显示），但每次发请求都会带上；
-    // loop 压缩时 leading system 会被原样保留，不会丢。
-    const inheritedSummary = useApp
-      .getState()
-      .sessions.find((s) => s.id === sid)?.inheritedSummary;
-    if (inheritedSummary) {
-      wire = [{ role: 'system', content: inheritedSummary }, ...wire];
-    }
-
-    // ───── 自动召回：把相关记忆与知识库片段注入这一轮 ─────
-    // 放在 system 消息里而不是伪造 user 消息，避免模型把召回内容当用户说的话。
-    // 召回同样不再要求嵌入模型：没配就退化成关键词匹配（Rust 侧会标 source=keyword）
-    if (!continuing && activeWorkspaceId) {
-      try {
-        if (settings.embedding.memoryRecall) {
-          const hits = await recallMemory(
-            memoryScope(activeWorkspaceId),
-            text,
-            embeddingCfg,
-            5,
-          );
-          if (hits.length > 0) {
-            const src = hits[0]?.source ?? 'semantic';
-            const header = t(src === 'keyword' ? 'chat.recallKeyword' : 'chat.recallSemantic');
-            wire.unshift({
-              role: 'system',
-              content: `${header}\n${hits.map((h) => `- ${h.text}`).join('\n')}`,
-            });
-          }
-        }
-      } catch {
-        // 召回失败不影响对话
+      // 附件内容拼进用户消息：模型看到的是「正文 + 文件内容」，
+      // 而消息气泡里只显示附件 chip，不重复展示一大段文本。
+      let wireText = text;
+      if (!continuing && files.length > 0) {
+        const blocks = await Promise.all(
+          files.map(async (a) => {
+            try {
+              const body = await api.readAbsolute(a.path, 200_000);
+              return `### ${a.name}\n\`\`\`\n${body}\n\`\`\``;
+            } catch (e) {
+              return `### ${a.name}\n（读取失败：${e instanceof Error ? e.message : String(e)}）`;
+            }
+          }),
+        );
+        wireText = `${text}\n\n## 附件内容\n\n${blocks.join('\n\n')}`;
       }
-    }
 
-    // 自动延续计数：跨 run 累计，用于限制最多自动续几轮
-    let roundsSoFar = 0;
-    // 本轮 run 有没有调用过工具 —— 没调用的轮次不该自动续
-    let lastRunHadToolCalls = false;
-    // 循环最后给的 stopReason（'completed' = 模型自己收尾了），用来决定要不要打「任务完成」标记
-    let doneReason: StopReason | null = null;
-    // 这次 run 是不是「撞预算」停的（轮次 / 工具 / token / 时长任一）
-    let budgetStoppedNow = false;
+      // 「继续」：历史里已经有全部上下文（含中断那条 assistant + 它的工具结果），
+      // 不再追加可见的用户消息，只在末尾补一条"接着干"的提示。
+      // UI 只显示本分支的消息；发请求时才拼上冻结的祖先消息。
+      const wireList = prior.filter(m => !covered.has(m.id));
+      if (userMsg) wireList.push({ ...userMsg, content: wireText });
+      const wire = toWire(wireList, sessionKey);
+      if (memo) wire.unshift({ role: 'system', content: memo.summary });
+      if (prefix.summary) wire.unshift({ role: 'system', content: prefix.summary });
+      if (continuing) {
+        wire.push({ role: 'user', synthetic: true, content: buildContinuePrompt(opts?.continueError) });
+      }
 
-    try {
-      lastRunHadToolCalls = false;
+      // ───── 自动召回：把相关记忆与知识库片段注入这一轮 ─────
+      // 放在 system 消息里而不是伪造 user 消息，避免模型把召回内容当用户说的话。
+      // 召回同样不再要求嵌入模型：没配就退化成关键词匹配（Rust 侧会标 source=keyword）
+      if (!continuing) {
+        try {
+          if (settings.embedding.memoryRecall) {
+            const hits = await recallMemory(
+              memoryScope(workspace.id),
+              text,
+              embeddingCfg,
+              5,
+            );
+            if (hits.length > 0) {
+              const src = hits[0]?.source ?? 'semantic';
+              const header = t(src === 'keyword' ? 'chat.recallKeyword' : 'chat.recallSemantic');
+              wire.unshift({
+                role: 'system',
+                content: `${header}\n${hits.map((h) => `- ${h.text}`).join('\n')}`,
+              });
+            }
+          }
+        } catch {
+          // 召回失败不影响对话
+        }
+      }
+
+      if (controller.signal.aborted) return;
       for await (const ev of runAgent(config, wire, {
         signal: controller.signal,
         inbox: {
@@ -1435,21 +1342,22 @@ export function ChatPage() {
       })) {
         switch (ev.type) {
           case 'token':
+            task.setPhase('writing');
             accText += ev.text;
-            streamPending.current = { text: accText, reasoning: accReasoning };
-            scheduleStream();
+            task.stream(accText, accReasoning);
             break;
           case 'reasoning':
+            task.setPhase('thinking');
             accReasoning += ev.text;
-            streamPending.current = { text: accText, reasoning: accReasoning };
-            scheduleStream();
+            task.stream(accText, accReasoning);
             break;
           case 'budget_extended':
             // 已经在 onExtend 里提示过，这里不重复弹
             break;
           case 'tool_start': {
+            task.setPhase('tools');
             // MCP 工具被调用 → 那台服务器续命，避免刚用就被判闲置
-            const srv = toolToServerRef.current[ev.name];
+            const srv = toolToServer[ev.name];
             if (srv) {
               mcpActiveRef.current[sessionKey] = touchServer(
                 mcpActiveOf(sessionKey),
@@ -1463,8 +1371,8 @@ export function ChatPage() {
             pendingToolCards.push({ id: ev.callId, name: ev.name, args: ev.args });
             // 界面当场就能画：运行中的工具卡走 run 状态，
             // 不等整轮结束（那条 assistant 消息此刻 content 还是空，会被消息列表藏起来）
-            setRun(sid, { toolCalls: liveCards() });
-            updateLastAssistantIn(sid, {
+            setRun(sid, { toolCalls: liveCards() }, assistantId);
+            patchAssistant({
               toolCalls: pendingToolCards.map((t) => ({
                 id: t.id,
                 name: t.name,
@@ -1481,12 +1389,12 @@ export function ChatPage() {
                 ev.result ? ` · ${String(ev.result).slice(0, 200)}` : ''
               }`,
             );
-            const card = pendingToolCards.find((t) => t.id === ev.callId);
+            const card = pendingToolCards.find(t => t.id === ev.callId && t.name === ev.name && t.ok === undefined);
             if (card) {
               card.result = ev.result;
               card.ok = ev.ok;
             }
-            setRun(sid, { toolCalls: liveCards() });
+            setRun(sid, { toolCalls: liveCards() }, assistantId);
             // 存一份给下一条用户消息用（tool 结果不进 store 的消息列表）
             {
               const bag = (toolResultsRef.current[sessionKey] ??= {});
@@ -1519,6 +1427,10 @@ export function ChatPage() {
             logInfo('agent', `已把 ${ev.count} 条补充内容并入上下文`);
             break;
           case 'compact':
+            if (ev.localOnly) {
+              toast('info', t('chat.contextTrimmed'));
+              break;
+            }
             dbg('agent', `压缩 ${ev.dropped} 条：${ev.before} → ${ev.after} tokens`);
             toast(
               'info',
@@ -1530,29 +1442,27 @@ export function ChatPage() {
             );
             break;
           case 'budget':
-            setBudget(ev);
+            setRun(sid, { budget: ev }, assistantId);
             break;
           case 'usage':
             {
               // 命中率要写进日志：不然「钱花在哪」永远查不出来（以前只有 prompt 总数）
-              const hit = ev.cacheReadTokens ?? 0;
-              const rate = ev.promptTokens > 0 ? Math.round((hit / ev.promptTokens) * 100) : 0;
+              const cache = cacheUsageLog(ev.cacheReadTokens, ev.promptTokens);
               log(
                 'debug',
                 'agent',
-                `本次请求 prompt ${ev.promptTokens} tok（缓存命中 ${hit}·${rate}%）· 输出 ${ev.completionTokens} tok`,
+                `本次请求 prompt ${ev.promptTokens} tok（${cache}）· 输出 ${ev.completionTokens} tok`,
               );
             }
             break;
           case 'approval_request':
-            // 先展示确认条；生成器随后的 requestApproval 会注册 resolver
-            setPendingApproval({ callId: ev.callId, name: ev.name, args: ev.args });
+            // requestApproval 会在创建等待队列后发布确认条。
             break;
           case 'error': {
             // 请求失败直接写进这条 assistant 消息里，摆在对话流中；
             // 不再弹顶部通知栏 —— 用户要看得到"是哪一轮失败、失败在什么地方"。
             const info = classifyLlmError(ev.message);
-            updateLastAssistantIn(sid, {
+            patchAssistant({
               error: {
                 kind: info.kind,
                 message: t(`chat.err.${info.kind}`),
@@ -1573,20 +1483,22 @@ export function ChatPage() {
               ev.reason === 'max_tool_calls' ||
               ev.reason === 'token_budget' ||
               ev.reason === 'time_budget';
-            setBudgetStopped(budgetStoppedNow);
+            setRun(sid, { budgetStopped: budgetStoppedNow }, assistantId);
             break;
           default:
             break;
         }
       }
     } catch (e) {
+      doneReason = 'error';
+      if (controller.signal.aborted) return;
       // 循环外抛出来的异常（不是 LLM 请求错误，那条走的是 error 事件）：
       // 以前只弹一个会消失的 toast，消息里什么都没有 —— 看起来又是「突然停了」。
       // 现在落成同一条错误条（错误消息 + 「继续」按钮），和网络失败复用一套。
       const msg = e instanceof Error ? e.message : String(e);
       logError('agent', `循环异常：${msg}`);
       const info = classifyLlmError(msg);
-      updateLastAssistantIn(sid, {
+      patchAssistant({
         error: {
           kind: info.kind,
           message: t(`chat.err.${info.kind}`),
@@ -1597,14 +1509,9 @@ export function ChatPage() {
       });
       toast('error', msg);
     } finally {
-      // 任务结束时如果还有没答的确认，按拒绝兑现，避免 Promise 永久挂起
-      if (approvalResolver.current) {
-        approvalResolver.current(false);
-        approvalResolver.current = null;
-      }
-      approvalDecision.current = null;
-      setPendingApproval(null);
-
+      task.finish();
+      if (tasks.current.get(sid) === task) tasks.current.delete(sid);
+      const resume = { sid, runId: assistantId };
       // 插话没赶上这一轮（用户在最后一步才发）。
       //
       // 它**已经在对话记录里了**（insertSend 时就落库），所以这里绝不能再用
@@ -1615,7 +1522,7 @@ export function ChatPage() {
       const leftover = inboxOf(sid).splice(0, inboxOf(sid).length);
       if (leftover.length > 0 && !controller.signal.aborted) {
         window.setTimeout(
-          () => void send(undefined, { continueFrom: insertedIdsRef.current[sid]?.[0] ?? sid }),
+          () => void send(undefined, { resume, continueFrom: insertedIdsRef.current[sid]?.[0] ?? sid }),
           160,
         );
       }
@@ -1628,7 +1535,7 @@ export function ChatPage() {
       // 关掉它就停在这儿，等用户点 BudgetBar 上的「继续」——那个按钮的 tooltip
       // 写着「用尽前已经做了什么」（多少轮 / 多少次工具 / 多少 token / 多久）。
       if (budgetStoppedNow && !controller.signal.aborted && leftover.length === 0) {
-        // 从 store 拿最新的设置（send 的 useCallback 闭包里的 settings 可能是旧的）
+        // 运行期间无人值守设置可能已改变。
         const unattended = useApp.getState().settings.unattendedMode !== false;
         if (!unattended) {
           logInfo('agent', '预算用尽 → 无人值守模式关着，停下等用户点「继续」');
@@ -1638,7 +1545,7 @@ export function ChatPage() {
           if (n <= MAX_BUDGET_AUTO_CONTINUES) {
             logInfo('agent', `预算用尽 → 无人值守模式自动继续（第 ${n} 次）`);
             toast('info', t('chat.budgetAutoContinue', { n }));
-            window.setTimeout(() => void send(t('budget.continuePrompt'), { auto: true }), 160);
+            window.setTimeout(() => void send(t('budget.continuePrompt'), { auto: true, resume }), 160);
           } else {
             logInfo(
               'agent',
@@ -1650,12 +1557,9 @@ export function ChatPage() {
       }
       delete runningAssistantRef.current[sid];
 
-      setRun(sid, { running: false, text: '', reasoning: '', toolCalls: [] });
-      setRunStartedAt(null);
-      delete abortsRef.current[sid];
-      if (streamSidRef.current === sid) streamSidRef.current = '';
-      flushStreamNow();
-      updateLastAssistantIn(sid, {
+      setRun(sid, { running: false, text: '', reasoning: '', toolCalls: [], approval: null }, assistantId);
+      const taskCompleted = doneReason === 'completed' && !controller.signal.aborted && pendingToolCards.length > 0;
+      patchAssistant({
         content: accText,
         reasoning: accReasoning || undefined,
         // 用户点了停止 / 任务被中断：留个标记，重启后也能看出这条是半截的
@@ -1663,9 +1567,7 @@ export function ChatPage() {
         // 「任务完成」的记号：模型自己收尾（不是撞预算、报错、被中断），
         // 而且这轮真的调过工具 —— 纯闲聊回一句不该挂个 🎉。
         // completedAt 是结束时间点（界面显示在 🎉 标记后面）。
-        ...(doneReason === 'completed' &&
-        !controller.signal.aborted &&
-        pendingToolCards.length > 0
+        ...(taskCompleted
           ? { completed: true, completedAt: new Date().toISOString() }
           : {}),
         producedFiles: collectProducedFiles(pendingToolCards),
@@ -1683,11 +1585,10 @@ export function ChatPage() {
       });
 
       // 任务完成时如果窗口在后台，发一条系统通知
-      if (settings.notifyOnBlur && accText.trim()) {
-        void notify({
-          title: 'RemindAI',
-          body: accText,
-        });
+      const current = useApp.getState();
+      if (taskCompleted && leftover.length === 0 && current.settings.notifyOnBlur) {
+        const title = current.sessions.find(s => s.id === sid)?.title;
+        void notify({ title: 'RemindAI', body: [t('chat.taskDone'), title].filter(Boolean).join(' · ') });
       }
 
       // ── 长期记忆自动抽取 ──
@@ -1699,18 +1600,17 @@ export function ChatPage() {
       if (
         settings.embedding.memoryStore &&
         !controller.signal.aborted &&
-        activeWorkspaceId &&
         activeCard &&
         accText.trim()
       ) {
         const turnUserText = continuing
-          ? (messages.filter((m) => m.role === 'user').slice(-1)[0]?.content ?? '')
+          ? (history.filter((m) => m.role === 'user').slice(-1)[0]?.content ?? '')
           : text;
         void extractMemoriesFromTurn({
           target: activeCard,
           userText: turnUserText,
           assistantText: accText,
-          scope: memoryScope(activeWorkspaceId),
+          scope: memoryScope(workspace.id),
           embedding: embeddingCfg,
           quotaMB: settings.embedding.memoryQuotaMB ?? 2048,
           signal: controller.signal,
@@ -1724,23 +1624,7 @@ export function ChatPage() {
           .catch(() => undefined);
       }
     }
-  }, [
-    input,
-    running,
-    activeCard,
-    workspace,
-    skills,
-    messages,
-    activeSessionId,
-    registry,
-    buildSystemPrompt,
-    toWire,
-    appendMessage,
-    setRunning,
-    setStreaming,
-    updateLastAssistant,
-    toast,
-  ]);
+  }
 
   /**
    * 插入发送。
@@ -1785,6 +1669,8 @@ export function ChatPage() {
       return;
     }
     const sid = activeSessionId ?? '';
+    const task = tasks.current.get(sid);
+    if (!task || task.controller.signal.aborted || useApp.getState().activeSessionId !== sid) return;
     // ① 立刻落进对话记录（并落盘）—— 位置是「当前这轮主对话之后、输出之前」。
     //
     // 以前要等 injected 事件才落库，等于在内存里悬着：这中间一旦中断（报错 / 点停止 /
@@ -1814,7 +1700,7 @@ export function ChatPage() {
   const stop = useCallback(() => {
     // 只停当前会话那个任务，别顺手把别的会话的活儿也掐了
     const sid = activeSessionId;
-    if (sid) abortsRef.current[sid]?.abort();
+    if (sid && useApp.getState().activeSessionId === sid) tasks.current.get(sid)?.controller.abort();
   }, [activeSessionId]);
 
   /** 导出当前对话 */
@@ -1876,7 +1762,10 @@ export function ChatPage() {
   // 切换会话时清空输入
   useEffect(() => {
     setInput('');
-  }, [activeSessionId]);
+    setAttachments([]);
+    setComposeHint(null);
+    setOpenChip(null);
+  }, [activeSessionId, activeWorkspaceId]);
 
   const isManual = settings.permissionMode === 'manual';
 
@@ -1887,33 +1776,6 @@ export function ChatPage() {
       <div className="chat">
         <header className="chat-head">
           <span className="title">{session?.title ?? t('chat.noSessionTitle')}</span>
-          {/* 分支必须一眼看出是「某对话的分支」：分支标签 + 点一下回到父对话 */}
-          {session?.parentId && (
-            <span className="branch-tag" title={t('chat.branchTagHint')}>
-              <GitBranch size={11} />
-              <span>{session.title}</span>
-              <span className="branch-tag-from">
-                {t('chat.branchFrom', {
-                  parent:
-                    sessions.find((s) => s.id === session.parentId)?.title ??
-                    t('chat.branchParentGone'),
-                })}
-              </span>
-              <button
-                type="button"
-                className="branch-tag-go"
-                onClick={() =>
-                  void useApp
-                    .getState()
-                    .selectSession(session.parentId!)
-                    .catch(() => undefined)
-                }
-                title={t('chat.branchGoParent')}
-              >
-                <CornerDownRight size={11} />
-              </button>
-            </span>
-          )}
           {modelCards.length > 0 && activeSessionId ? (
           <select
             className="model-switch"
@@ -1963,56 +1825,56 @@ export function ChatPage() {
             )}
           </button>
 
-          {session && messages.length > 0 && (
-            <>
+          {/* 普通会话和分支共用同一个工具栏。只处理当前页面的消息，不包含隐藏的继承历史。 */}
+          {session && (
+            <div className="chat-actions">
               <button
                 className="ghost"
                 title={t('chat.exportTitle')}
+                aria-label={t('chat.exportTitle')}
                 onClick={() => void doExport()}
-                disabled={exporting}
+                disabled={exporting || messages.length === 0}
               >
                 <Download size={14} />
               </button>
               <button
                 className="ghost"
                 title={t('chat.longShot')}
+                aria-label={t('chat.longShot')}
                 onClick={() => void doLongShot()}
-                disabled={shooting}
+                disabled={shooting || messages.length === 0}
               >
                 <Camera size={14} />
               </button>
-            </>
-          )}
-          {foldableTurnKeys(messages).length > 0 && (
-            <>
               <button
                 className="ghost"
                 title={t('chat.foldAll')}
+                aria-label={t('chat.foldAll')}
                 onClick={foldAllTurns}
+                disabled={foldKeys.length === 0}
               >
                 <ChevronsDownUp size={14} />
               </button>
               <button
                 className="ghost"
                 title={t('chat.unfoldAll')}
+                aria-label={t('chat.unfoldAll')}
                 onClick={unfoldAllTurns}
+                disabled={foldKeys.length === 0}
               >
                 <ChevronsUpDown size={14} />
               </button>
-            </>
+              <button
+                className="ghost"
+                title={t(branchBusy ? 'chat.branchBusy' : 'chat.branch')}
+                aria-label={t('chat.branch')}
+                onClick={startBranch}
+                disabled={branchBusy || (!messages.length && !session.forkRefs && !session.inheritedSummary)}
+              >
+                {branchBusy ? <Loader2 size={14} className="spin" /> : <GitBranch size={14} />}
+              </button>
+            </div>
           )}
-          {/* 顶栏最后一个：在某对话上另起一个继承上下文摘要的分支 */}
-          {session && messages.length > 0 && (
-            <button
-              className="ghost"
-              title={branchBusy ? t('chat.branchBusy') : t('chat.branch')}
-              onClick={startBranch}
-              disabled={branchBusy || !activeCard}
-            >
-              {branchBusy ? <Loader2 size={14} className="spin" /> : <GitBranch size={14} />}
-            </button>
-          )}
-
         </header>
 
         {!session ? (
@@ -2025,7 +1887,7 @@ export function ChatPage() {
         ) : (
           <>
             {running && elapsed > 0 && (
-              <div className="thinking-timer">{t('chat.thinkingFor', { s: elapsed })}</div>
+              <div className="thinking-timer">{phaseLabel} {elapsed}s</div>
             )}
 
             <div className="chat-body">
@@ -2035,6 +1897,7 @@ export function ChatPage() {
                 onToggleFold={toggleTurnFold}
               messages={messages}
               streamingText={streamingText}
+              phaseLabel={phaseLabel}
               streamingReasoning={streamingReasoning}
               streamingToolCalls={streamingToolCalls}
               running={running}
@@ -2047,18 +1910,23 @@ export function ChatPage() {
                 while (userIdx >= 0 && messages[userIdx]?.role !== 'user') userIdx--;
                 const prevUser = messages[userIdx];
                 if (!prevUser) return;
+                void clearSummary(session.id);
                 truncateFrom(prevUser.id);
                 setInput(prevUser.content);
                 toast('info', t('chat.regenerateHint'));
               }}
               onEdit={(id, text) => {
+                void clearSummary(session.id);
                 updateMessage(id, { content: text });
               }}
               onDelete={(id) => {
                 setConfirmAsk({
                   title: t('chat.confirmDeleteMsg'),
                   confirmLabel: t('common.delete'),
-                  onConfirm: () => deleteMessage(id),
+                  onConfirm: () => {
+                    void clearSummary(session.id);
+                    deleteMessage(id);
+                  },
                 });
               }}
               onExportOne={(m) => {
@@ -2097,7 +1965,7 @@ export function ChatPage() {
             </div>
 
             {/* 工作中：转圈 + 计时，任务结束立刻消失 */}
-            {running && <ThinkingBar />}
+            {running && <ThinkingBar label={phaseLabel} seconds={elapsed} />}
 
             <BudgetBar
               state={budget}
@@ -2112,25 +1980,24 @@ export function ChatPage() {
                   <div className="approval-title">
                     {t('chat.approvalTitle', { name: pendingApproval.name })}
                   </div>
-                  <div className="approval-args">{summarizeApprovalArgs(pendingApproval.args)}</div>
+                  <div className="approval-args" title={workspace?.path}>
+                    {workspace?.name} / {session?.title}
+                  </div>
+                  <div className="approval-args" title={JSON.stringify(pendingApproval.args)}>
+                    {summarizeApprovalArgs(pendingApproval.args)}
+                  </div>
                 </div>
                 <button
                   className="ghost"
-                  onClick={() => {
-                    // 记住这个工具：写进设置，重启后也不用再问
-                    const next = new Set(alwaysAllow).add(pendingApproval.name);
-                    setAlwaysAllow(next);
-                    void updateSettings({ alwaysAllowTools: [...next] });
-                    resolveApproval(true);
-                  }}
+                  onClick={() => resolveApproval(pendingApproval, true, true)}
                   title={t('chat.alwaysAllowHint')}
                 >
                   {t('chat.alwaysAllow')}
                 </button>
-                <button className="ghost" onClick={() => resolveApproval(false)}>
+                <button className="ghost" onClick={() => resolveApproval(pendingApproval, false)}>
                   {t('chat.deny')}
                 </button>
-                <button className="primary" onClick={() => resolveApproval(true)}>
+                <button className="primary" onClick={() => resolveApproval(pendingApproval, true)}>
                   {t('chat.allow')}
                 </button>
               </div>
@@ -2372,8 +2239,11 @@ export function ChatPage() {
                         onClick={() => {
                           // 先中止当前这一轮，等它落地再发新消息；
                           // 直接并发会让两条消息同时写会话，顺序会乱。
-                          stop();
-                          window.setTimeout(() => void send(), 260);
+                          const task = activeSessionId && tasks.current.get(activeSessionId);
+                          if (!task || task.controller.signal.aborted) return;
+                          const resume = { sid: task.sessionId, runId: task.runId };
+                          task.controller.abort();
+                          void task.finished.then(() => send(undefined, { resume }));
                         }}
                         disabled={!input.trim()}
                         title={t('chat.interruptSend')}
@@ -2605,10 +2475,15 @@ export function ChatPage() {
             {confirmAsk.desc && <div className="modal-desc">{confirmAsk.desc}</div>}
             <div className="modal-actions">
               <button onClick={() => setConfirmAsk(null)}>{t('common.cancel')}</button>
+              {confirmAsk.compressedBranch && (
+                <button disabled={!activeCard} onClick={() => {
+                  setConfirmAsk(null);
+                  confirmAsk.compressedBranch?.();
+                }}>{t('chat.branchCompact')}</button>
+              )}
               <button
-                className="danger"
+                className={confirmAsk.compressedBranch ? 'primary' : 'danger'}
                 onClick={() => {
-                  // 先关掉弹窗，再执行 —— 用户点了「确定」才删
                   const go = confirmAsk.onConfirm;
                   setConfirmAsk(null);
                   go();

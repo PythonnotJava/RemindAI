@@ -46,6 +46,10 @@ export interface Session {
   parentId?: string;
   /** 分支序号（命名「分支 n」用，同一父会话下从 1 递增） */
   branchIndex?: number;
+  /** 创建分支时父会话自身的消息版本，按当时顺序排列。空数组也表示完整分支。 */
+  forkRefs?: string[];
+  /** 分叉时可复用的压缩结果。完整历史仍能通过 forkRefs 找回。 */
+  forkMemo?: { summary: string; droppedIds: string[]; fidelity: string };
   /**
    * 从父会话继承的上下文摘要（纯文本，模型可见 / 界面不显示成一条消息）。
    *
@@ -72,6 +76,8 @@ export interface ToolCall {
 
 export interface Message {
   id: string;
+  /** 原版本被分支引用后再次编辑时生成，UI 使用的消息 id 保持不变。 */
+  forkVersion?: string;
   sessionId: string;
   role: MessageRole;
   content: string;
@@ -208,12 +214,10 @@ export interface AppSettings {
   /** 启用的内置技能名（开则对所有工作区生效，关则不参与） */
   enabledBuiltinSkills: string[];
   permissionMode: PermissionMode;
-  /**
-   * 「始终允许」过的工具名（跨会话、重启后仍然生效）。
-   *
-   * 以前只存在页面 state 里，刷新就没了 —— 每次开应用都要重新点一遍。
-   */
+  /** 旧版全局授权，仅保留配置兼容，不自动授予其他会话。 */
   alwaysAllowTools?: string[];
+  /** 每个聊天独立记住的授权。放在设置中，分支和导入的对话不携带权限。 */
+  toolGrantsBySession?: Record<string, string[]>;
   /**
    * 「无人值守通道」（在线 API / 对外 API 桥）在 manual 模式下，确认是否自动放行。
    *
@@ -526,6 +530,7 @@ export type AgentEvent =
        * UI 用它提示「已压缩 N 条」，before/after 是估算 token。
        */
       type: 'compact';
+      localOnly?: boolean;
       dropped: number;
       before: number;
       after: number;

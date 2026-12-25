@@ -211,6 +211,8 @@ export async function handleRequest(
                   baseUrl: card.baseUrl,
                   apiKey: card.apiKey,
                   modelId: card.modelId,
+                  contextWindow: card.contextWindow,
+                  maxOutputTokens: card.maxOutputTokens,
                 },
                 head,
                 fid,

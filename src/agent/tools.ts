@@ -238,13 +238,14 @@ const searchFiles: ToolPlugin = {
   definition: {
     name: 'fs_search',
     description:
-      '在工作区内搜索文本。底层是随包的 ripgrep：pattern 是正则（也支持用 | 表示或），' +
+      '搜索代码优先用此工具，可并行。直接调用 ripgrep，pattern 是正则（也支持用 | 表示或），' +
       'glob 过滤文件名（如 *.ts），context 返回命中行前后的行数。' +
       '要按文件名找文件用 fs_list，要读整文件用 fs_read。',
     parameters: {
       type: 'object',
       properties: {
         pattern: { type: 'string', description: '搜索模式（正则）' },
+        path: { type: 'string', description: '工作区相对目录或文件，默认根目录。通配符写到 glob' },
         glob: { type: 'string', description: '文件名过滤，如 *.ts' },
         max_results: { type: 'number', description: '最多返回条数，默认 80' },
         case_insensitive: { type: 'boolean', description: '忽略大小写' },
@@ -258,6 +259,7 @@ const searchFiles: ToolPlugin = {
     const pattern = String(args.pattern ?? '');
     try {
       const res = await api.rgSearch(ctx.workspacePath, pattern, {
+        path: args.path as string | undefined,
         glob: args.glob as string | undefined,
         maxResults: args.max_results as number | undefined,
         caseInsensitive: args.case_insensitive as boolean | undefined,
@@ -266,19 +268,29 @@ const searchFiles: ToolPlugin = {
       });
       return { ok: true, content: json(res) };
     } catch (e) {
-      // rg 缺失或不可用时回退到纯 Rust 实现 —— 内置工具宁可慢，也不能没有
+      // 参数错误、超时等不能改用范围更广、语义不同的搜索来掩盖。
+      const reason = e instanceof Error ? e.message : String(e);
+      if (reason !== '安装包内没有找到 rg.exe' || (args.path && args.path !== '.') ||
+          args.case_insensitive || args.context || (args.fixed_strings && pattern.includes('|')) ||
+          (!args.fixed_strings && /[\\^$.*+?()[\]{}]/.test(pattern))) {
+        return { ok: false, content: json({ status: reason.includes('超时') ? 'timeout' : 'failed', error: reason }) };
+      }
+      const limit = Math.max(1, Math.min(500, Number(args.max_results ?? 80)));
       const fallback = await api.fsSearch(
         ctx.workspacePath,
         pattern,
         args.glob as string | undefined,
-        args.max_results as number | undefined,
+        limit + 1,
       );
       return {
         ok: true,
         content: json({
           engine: 'fallback',
           note: `rg 不可用（${e instanceof Error ? e.message : String(e)}），已退回内置搜索`,
-          hits: fallback,
+          status: fallback.length > limit ? 'truncated' : fallback.length ? 'success' : 'no_match',
+          count: Math.min(limit, fallback.length),
+          truncated: fallback.length > limit,
+          hits: fallback.slice(0, limit),
         }),
       };
     }
@@ -300,7 +312,7 @@ const runCompact: ToolPlugin = {
       '用随包内置的 rtk 执行命令，输出经过压缩（比 shell_exec 省 60~90% token）。' +
       'rtk 是「代理原生命令」的：它能用哪些子命令取决于 PATH 上有哪些程序。' +
       '本机已保证 rg 可用（我们自带），git / node / python / dotnet / docker 若已安装也能用。' +
-      '推荐：git status|diff|log、rg <pattern> <path>、dotnet test、docker ps、err <cmd>、test <cmd>。' +
+      '推荐：git status|diff|log、dotnet test、docker ps、err <cmd>、test <cmd>。' +
       '⚠ Windows 上没有 ls/tree/find/grep/wc 这些 Unix 程序，传这些会报"不是内部或外部命令"。' +
       '列目录用 fs_list，找文本用 fs_search，读文件用 fs_read，数行数用 run_python。' +
       '需要逐字原始输出时用 shell_exec。',
@@ -341,7 +353,7 @@ const shellExec: ToolPlugin = {
   definition: {
     name: 'shell_exec',
     description:
-      '执行 shell 命令（Windows 走 PowerShell）。默认超时 120 秒。输出保留头尾各 16K/24K 字节。',
+      '在工作区根目录执行命令（Windows PowerShell）。代码搜索优先 fs_search。默认超时 120 秒，输出保留头尾 16K/24K 字节。',
     parameters: {
       type: 'object',
       properties: {
@@ -358,10 +370,15 @@ const shellExec: ToolPlugin = {
       args.timeout_ms as number | undefined,
     );
     const ok = out.exit_code === 0 && !out.timed_out;
+    const truncated = Boolean(out.output_still_open) || /…\[中间省略 \d+ 字节\]…/.test(out.stdout + out.stderr);
+    const diagnostic = !ok && !out.timed_out ? shellDiagnostic(String(args.command ?? ''), out.stdout) : '';
     return {
       ok,
       content: json({
         exit_code: out.exit_code,
+        status: out.timed_out ? 'timeout' : !ok ? 'failed' : truncated ? 'truncated' : 'success',
+        ...(truncated ? { truncated: true } : {}),
+        ...(diagnostic ? { diagnostic } : {}),
         timed_out: out.timed_out,
         duration_ms: out.duration_ms,
         stdout: out.stdout,
@@ -381,6 +398,20 @@ const shellExec: ToolPlugin = {
     };
   },
 };
+
+// PowerShell 的退出码无法还原每条子命令的状态。只给排查提示，不推断成功。
+function shellDiagnostic(command: string, stdout: string): string {
+  if (!/(?:^|[;&|\s])rg(?:\.exe)?\s/i.test(command)) return '';
+  const tips: string[] = [];
+  if (/[\\/][^\\/\s;"']*[*?]/.test(command)) tips.push('路径通配符请改用目录加 -g "*.rs"。');
+  if (/\|\s*(?:select-object|select)\b[^;|\n]*\s-first\s+\d+/i.test(command) &&
+      !/\s-wait\b/i.test(command)) {
+    tips.push('Select-Object -First 可能提前停止上游，建议用 fs_search 的 max_results 或加 -Wait。');
+  }
+  if (/2\s*>\s*\$null\b/i.test(command)) tips.push('2>$null 隐藏了错误信息，排查时请移除。');
+  if (!tips.length) return '';
+  return (stdout.trim() ? '已有输出，不能确认全部命令成功。请先检查结果，避免整串重跑。' : '') + tips.join('');
+}
 
 const shellBackground: ToolPlugin = {
   id: 'builtin.shell.background',

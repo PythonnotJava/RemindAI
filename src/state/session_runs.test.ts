@@ -58,6 +58,33 @@ beforeEach(() => {
 });
 
 describe('按会话并行运行', () => {
+  it('旧任务晚到的刷新和结束不能覆盖新任务', () => {
+    const { setRun } = useApp.getState();
+    setRun('a1', { runId: 'new', running: true, text: 'current' });
+    setRun('a1', { running: false, text: 'late' }, 'old');
+    expect(useApp.getState().streamingText).toBe('current');
+    expect(useApp.getState().runs.a1?.running).toBe(true);
+  });
+
+  it('删除本轮回复后，迟到的更新不能改写前一条回复', () => {
+    const { appendMessageTo, updateLastAssistantIn } = useApp.getState();
+    appendMessageTo('a1', msg('first', 'a1', 'assistant', 'original'));
+    updateLastAssistantIn('a1', { content: 'late' }, 'deleted');
+    expect(useApp.getState().messages[0]?.content).toBe('original');
+  });
+
+  it('快速切回工作区时以最后选择的会话为准', async () => {
+    const { selectWorkspace, setRun } = useApp.getState();
+    setRun('a1', { running: true, text: 'A' });
+    setRun('b1', { running: true, text: 'B' });
+    await Promise.all([
+      selectWorkspace('wsB', { sessionId: 'b1' }),
+      selectWorkspace('wsA', { sessionId: 'a1' }),
+    ]);
+    expect(useApp.getState().activeSessionId).toBe('a1');
+    expect(useApp.getState().streamingText).toBe('A');
+  });
+
   it('A 在跑时，B 的运行态是独立的', () => {
     const { setRun } = useApp.getState();
     setRun('a1', { running: true, text: '正在做 A 的活' });

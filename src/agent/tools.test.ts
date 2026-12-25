@@ -11,6 +11,7 @@ const skillHook = vi.hoisted(() => ({
 
 /** Android 环境（system_env 里的 android 块）：默认空，用例可改 */
 const androidHook = vi.hoisted(() => ({ env: null as null | Record<string, unknown> }));
+const searchApi = vi.hoisted(() => ({ rgSearch: vi.fn(), fsSearch: vi.fn() }));
 
 const store = new Map<string, string>();
 const files = new Map<string, string>();
@@ -23,6 +24,7 @@ let execImpl: (cmd: string) => {
 
 vi.mock('@/ui/api', () => ({
   api: {
+    ...searchApi,
     storeRead: async (k: string) => store.get(k) ?? '',
     storeWrite: async (k: string, v: string) => {
       store.set(k, v);
@@ -385,6 +387,59 @@ describe('后台任务 PID / 自身 PID', () => {
     expect(j.android?.android_home).toBe('D:\\SDK\\AndroidSDK');
     expect(j.android?.platforms).toEqual(['android-34']);
     androidHook.env = null;
+  });
+});
+
+describe('搜索结果与 PowerShell 诊断', () => {
+  beforeEach(() => {
+    searchApi.rgSearch.mockReset();
+    searchApi.fsSearch.mockReset();
+  });
+
+  it('子目录搜索直接传参，无匹配仍保留 rg 退出码', async () => {
+    searchApi.rgSearch.mockResolvedValue({ status: 'no_match', exit_code: 1, hits: [] });
+    const r = await reg().execute('fs_search', { path: 'crates/src', pattern: 'T', glob: '*.rs', max_results: 15 }, ctx);
+    expect(searchApi.rgSearch).toHaveBeenCalledWith('/ws', 'T', expect.objectContaining({
+      path: 'crates/src', glob: '*.rs', maxResults: 15,
+    }));
+    expect(r.ok).toBe(true);
+    expect(JSON.parse(r.content)).toMatchObject({ status: 'no_match', exit_code: 1 });
+  });
+
+  it.each(['regex parse error', 'rg 搜索超时', '路径越界'])('错误不触发全目录回退：%s', async error => {
+    searchApi.rgSearch.mockRejectedValue(new Error(error));
+    const r = await reg().execute('fs_search', { pattern: 'abc' }, ctx);
+    expect(r.ok).toBe(false);
+    expect(JSON.parse(r.content).error).toBe(error);
+    expect(searchApi.fsSearch).not.toHaveBeenCalled();
+  });
+
+  it('只有缺少 rg 且请求可兼容时才降级', async () => {
+    searchApi.rgSearch.mockRejectedValue(new Error('安装包内没有找到 rg.exe'));
+    searchApi.fsSearch.mockResolvedValue([]);
+    expect((await reg().execute('fs_search', { pattern: 'abc', path: 'src' }, ctx)).ok).toBe(false);
+    const r = await reg().execute('fs_search', { pattern: 'abc' }, ctx);
+    expect(searchApi.fsSearch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(r.content).engine).toBe('fallback');
+  });
+
+  it('给复合搜索提示，但有输出也不改写失败', async () => {
+    execImpl = () => ({ exit_code: 1, stdout: 'match', stderr: '' });
+    const command = '& rg foo src/mono*.rs 2>$null; rg bar src | Select-Object -First 15';
+    const r = await reg().execute('shell_exec', { command }, ctx);
+    const j = JSON.parse(r.content);
+    expect(r.ok).toBe(false);
+    expect(j).toMatchObject({ status: 'failed', stdout: 'match', exit_code: 1 });
+    expect(j.diagnostic).toContain('-Wait');
+    expect(j.diagnostic).toContain('-g');
+    expect(j.diagnostic).toContain('2>$null');
+  });
+
+  it('构建失败不被判为无匹配或部分成功', async () => {
+    execImpl = () => ({ exit_code: 1, stdout: 'test failed', stderr: '' });
+    const r = await reg().execute('shell_exec', { command: 'pnpm test' }, ctx);
+    expect(r.ok).toBe(false);
+    expect(JSON.parse(r.content).diagnostic).toBeUndefined();
   });
 });
 

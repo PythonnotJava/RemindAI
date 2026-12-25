@@ -27,6 +27,7 @@ vi.mock('@/ui/api', () => ({
 }));
 
 import { useApp, recoverMessages } from './store';
+import { archiveKey, inheritedHistory, sessionTree } from './branches';
 
 const SID = 's1';
 
@@ -192,5 +193,69 @@ describe('重启后恢复历史', () => {
     const st = useApp.getState();
     expect(st.activeSessionId).toBe('new');
     expect(st.messages.map((m) => m.content)).toEqual(['最近一次']);
+  });
+});
+
+
+describe('完整历史分支', () => {
+  const read = (id: string) => {
+    const state = useApp.getState();
+    return inheritedHistory(state.sessions, state.messagesBySession, id);
+  };
+
+  it('分支只显示自己的消息，父会话编辑、删除和重启不影响已保存的版本', async () => {
+    const original = [
+      msg('u', 'user', '原始任务'),
+      msg('a', 'assistant', '结果', {
+        toolCalls: [{ id: 'tool', name: 'read', arguments: { path: 'a' }, result: '已保存的工具结果' }],
+      }),
+    ];
+    seedDisk(original);
+    await useApp.getState().bootstrap();
+    const app = useApp.getState();
+    const memo = { summary: '先前的摘要', droppedIds: ['u'], fidelity: 'balanced' };
+    const first = (await app.createBranch(SID, undefined, memo))!;
+    expect(useApp.getState().messages).toEqual([]);
+    expect(read(first).messages).toEqual(original);
+    expect(useApp.getState().messagesBySession[archiveKey(SID)]).toBeUndefined();
+    await app.selectSession(SID);
+    app.updateMessage('u', { content: '修订任务' });
+    app.deleteMessage('a');
+    const second = (await app.createBranch(SID))!;
+    expect(read(second).messages.map(m => m.content)).toEqual(['修订任务']);
+    await app.selectSession(SID);
+    app.setMessages([]);
+    await vi.waitFor(() => {
+      const disk = JSON.parse(slots.get('messages') ?? '{}');
+      expect(disk[archiveKey(SID)]).toHaveLength(3);
+    });
+    await app.bootstrap();
+    expect(read(first).messages).toEqual(original);
+    expect(read(second).messages.map(m => m.content)).toEqual(['修订任务']);
+    expect(useApp.getState().sessions.find(s => s.id === first)?.forkMemo).toEqual(memo);
+  });
+
+  it('跨多级分支按顺序恢复，后续追加互不影响，根会话删除时整棵树一起删除', async () => {
+    seedDisk([msg('u', 'user', '根')]);
+    await useApp.getState().bootstrap();
+    const app = useApp.getState();
+    const a = (await app.createBranch(SID))!;
+    app.appendMessageTo(a, msg('a1', 'user', '分支', { sessionId: a }));
+    const b = (await app.createBranch(a))!;
+    app.appendMessageTo(SID, msg('new', 'user', '不继承'));
+    expect(read(b).messages.map(m => m.content)).toEqual(['根', '分支']);
+    expect(sessionTree(useApp.getState().sessions).map(x => x.depth)).toEqual([0, 1, 2]);
+    await app.deleteSession(SID);
+    expect(useApp.getState().sessions).toEqual([]);
+    expect(useApp.getState().activeSessionId).toBeNull();
+  });
+
+  it('旧版摘要是继承边界，嵌套完整分支不重放已被摘要的原始历史', async () => {
+    seedDisk([msg('u', 'user', '已摘要')]);
+    await useApp.getState().bootstrap();
+    const app = useApp.getState();
+    const compressed = (await app.createBranch(SID, '旧版摘要'))!;
+    const full = (await app.createBranch(compressed))!;
+    expect(read(full)).toEqual({ summary: '旧版摘要', messages: [] });
   });
 });

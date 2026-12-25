@@ -39,7 +39,7 @@ os.makedirs(OUT_DIR)
 shutil.copy2(EXE, os.path.join(OUT_DIR, 'RemindAI.exe'))
 shutil.copytree(res_dst, os.path.join(OUT_DIR, 'resources'))
 
-readme = """RemindAI V2.0 便携版
+readme = """RemindAI V2.0.1 便携版
 ====================
 
 直接双击 RemindAI.exe 运行。
@@ -67,7 +67,7 @@ with open(os.path.join(OUT_DIR, '使用说明.txt'), 'w', encoding='utf-8') as f
     f.write(readme)
 
 # 3. 打 zip
-zip_path = os.path.join(OUT_DIR, 'RemindAI-V2.0-portable.zip')
+zip_path = os.path.join(OUT_DIR, 'RemindAI-V2.0.1-portable.zip')
 if os.path.exists(zip_path):
     os.remove(zip_path)
 with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:

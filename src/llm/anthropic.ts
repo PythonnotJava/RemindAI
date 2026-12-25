@@ -180,7 +180,7 @@ export async function* streamAnthropic(req: LlmRequest): AsyncGenerator<LlmStrea
   let promptTokens = 0;
   let completionTokens = 0;
   /** 缓存命中 / 写入（Anthropic 独有的 cache_* 计费桶） */
-  let cacheReadTokens = 0;
+  let cacheReadTokens: number | undefined;
   let cacheWriteTokens = 0;
   /** 收到过协议层的「说完了」信号（message_delta.stop_reason / message_stop） */
   let sawStop = false;
@@ -214,9 +214,9 @@ export async function* streamAnthropic(req: LlmRequest): AsyncGenerator<LlmStrea
           )?.usage;
           // Anthropic 的 input_tokens 只算「没命中缓存」的那部分；
           // 计费输入 = input + cache_read + cache_creation。上下文占用/预算要看总和。
-          cacheReadTokens = usage?.cache_read_input_tokens ?? 0;
+          cacheReadTokens = usage?.cache_read_input_tokens ?? undefined;
           cacheWriteTokens = usage?.cache_creation_input_tokens ?? 0;
-          promptTokens = (usage?.input_tokens ?? 0) + cacheReadTokens + cacheWriteTokens;
+          promptTokens = (usage?.input_tokens ?? 0) + (cacheReadTokens ?? 0) + cacheWriteTokens;
           completionTokens = usage?.output_tokens ?? 0;
           continue;
         }

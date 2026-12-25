@@ -38,6 +38,7 @@ import type { Attachment, Message, ToolCall } from '@/core/types';
 interface Props {
   messages: Message[];
   streamingText: string;
+  phaseLabel?: string;
   streamingReasoning: string;
   /**
    * 运行中的工具调用。
@@ -140,6 +141,7 @@ export function foldableTurnKeys(messages: Message[]): string[] {
 export function MessageList({
   messages,
   streamingText,
+  phaseLabel,
   streamingReasoning,
   streamingToolCalls,
   running,
@@ -250,7 +252,7 @@ export function MessageList({
     const el = ref.current;
     if (!el || !stuck) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages, streamingText, stuck]);
+  }, [messages, streamingText, streamingReasoning, streamingToolCalls, running, stuck]);
 
   // stuck 的实时镜像：ResizeObserver 的回调闭包拿不到最新 state
   const stuckRef = useRef(stuck);
@@ -291,8 +293,11 @@ export function MessageList({
   }, [firstId]);
 
   // 自己发消息：无论之前翻到哪儿，都回到最下面
-  const lastId = messages[messages.length - 1]?.id ?? '';
-  const lastRole = messages[messages.length - 1]?.role ?? '';
+  // 用户消息和 assistant 占位通常在同一次 React 提交中出现。
+  const last = messages.at(-1);
+  const sent = running && last?.role === 'assistant' ? messages.at(-2) : last;
+  const lastId = sent?.id ?? '';
+  const lastRole = sent?.role ?? '';
   useEffect(() => {
     if (lastRole !== 'user') return;
     setStuck(true);
@@ -306,7 +311,7 @@ export function MessageList({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const target = el.firstElementChild;
+    const target = el.querySelector('.message-content');
     if (!target || typeof ResizeObserver === 'undefined') return;
 
     const ro = new ResizeObserver(() => {
@@ -344,6 +349,7 @@ export function MessageList({
       }}
       onClick={() => selMenu && setSelMenu(null)}
     >
+      <div className="message-content" style={{ display: 'flow-root' }}>
       {hidden > 0 && (
         <button className="load-earlier" onClick={loadEarlier}>
           {t('chat.loadEarlier', { n: hidden })}
@@ -425,7 +431,7 @@ export function MessageList({
               <Markdown content={streamingText} streaming />
             ) : (
               !streamingToolCalls?.length && (
-              <span style={{ color: 'var(--text-faint)' }}>{t('chat.thinking')}</span>
+              <span style={{ color: 'var(--text-faint)' }}>{phaseLabel ?? t('chat.thinking')}</span>
               )
             )}
           </div>
@@ -440,6 +446,7 @@ export function MessageList({
         </div>
       )}
 
+      </div>
       {selMenu && (
         <>
           <div className="sel-menu-mask" onClick={() => setSelMenu(null)} />
@@ -996,8 +1003,13 @@ function failureText(name: string, result?: string): string {
   if (!result) return '没有返回内容';
   try {
     const j = JSON.parse(result) as Record<string, unknown>;
-    const pick = j.stderr ?? j.error ?? j.message ?? j.content ?? j.output;
-    if (typeof pick === 'string' && pick.trim()) return pick.trim().slice(0, 600);
+    const pick = [j.stderr, j.error, j.message, j.content, j.output]
+      .find((s): s is string => typeof s === 'string' && Boolean(s.trim()));
+    const tip = name === 'shell_exec' && typeof j.diagnostic === 'string' ? j.diagnostic : '';
+    if (pick || tip) return [tip, pick?.trim()].filter(Boolean).join('\n').slice(0, 600);
+    if (name === 'shell_exec' && typeof j.stdout === 'string' && j.stdout.trim()) {
+      return j.stdout.trim().slice(-600);
+    }
   } catch {
     /* 不是 JSON，走下面的原文 */
   }
@@ -1009,17 +1021,24 @@ function resultHint(name: string, result?: string): string {
   if (!result) return '';
   try {
     if (name === 'shell_exec' || name === 'run_python' || name === 'run_js') {
-      const j = JSON.parse(result) as { exit_code?: number; timed_out?: boolean };
+      const j = JSON.parse(result) as { exit_code?: number; timed_out?: boolean; truncated?: boolean };
       if (j.timed_out) return 'timeout';
-      return j.exit_code === 0 ? 'exit 0' : `exit ${j.exit_code ?? '?'}`;
+      return `exit ${j.exit_code ?? '?'}` + (j.truncated ? ' · ' + i18nGlobalT('chat.truncatedResult') : '');
     }
     if (name === 'fs_read') {
       const lines = result.split('\n').length;
       return i18nGlobalT('chat.rows', { n: lines });
     }
     if (name === 'fs_list' || name === 'fs_search') {
-      const j = JSON.parse(result) as unknown;
-      return Array.isArray(j) ? i18nGlobalT('chat.items', { n: j.length }) : '';
+      const j = JSON.parse(result) as { hits?: unknown[]; status?: string; truncated?: boolean };
+      if (Array.isArray(j)) return i18nGlobalT('chat.items', { n: j.length });
+      if (!Array.isArray(j.hits)) return '';
+      if (j.status === 'no_match') return i18nGlobalT('chat.noMatch');
+      return [
+        i18nGlobalT('chat.items', { n: j.hits.length }),
+        j.status === 'partial' && i18nGlobalT('chat.partialResult'),
+        j.truncated && i18nGlobalT('chat.truncatedResult'),
+      ].filter(Boolean).join(' · ');
     }
     if (name === 'run_parallel') {
       const j = JSON.parse(result) as { results?: unknown[] };

@@ -129,6 +129,7 @@ export const api = {
     workspace: string,
     pattern: string,
     opts?: {
+      path?: string;
       glob?: string;
       maxResults?: number;
       caseInsensitive?: boolean;
@@ -136,11 +137,17 @@ export const api = {
       context?: number;
     },
   ) =>
-    call<{ engine: string; hits: { path: string; line: number; text: string }[]; count: number; truncated: boolean }>(
+    call<{
+      engine: string; hits: { path: string; line: number; text: string }[]; count: number;
+      context_lines: { path: string; line: number; text: string }[];
+      truncated: boolean; exit_code: number; status: 'success' | 'no_match' | 'partial' | 'truncated';
+      stderr: string;
+    }>(
       'rg_search',
       {
         workspace,
         pattern,
+        path: opts?.path,
         glob: opts?.glob,
         maxResults: opts?.maxResults,
         caseInsensitive: opts?.caseInsensitive,

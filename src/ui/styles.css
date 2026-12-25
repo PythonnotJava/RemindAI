@@ -362,49 +362,31 @@ select:focus {
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   background: var(--bg-elev);
+}
+.chat-head .chat-actions {
+  display: flex;
+  flex: none;
+  margin-left: auto;
+  gap: 2px;
+}
+.chat-actions button.ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
 }
 .chat-head .title {
   font-weight: 500;
-  flex: 1;
+  flex: 1 1 76px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* 分支标识：顶栏标题旁的「分支 n · 来自「父对话」」标签（可点回父对话） */
-.branch-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--accent);
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: nowrap;
-}
-.branch-tag-from {
-  color: var(--text-dim);
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.branch-tag-go {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 2px;
-  border: none;
-  background: transparent;
-  color: var(--text-dim);
-  cursor: pointer;
-}
-.branch-tag-go:hover {
-  color: var(--accent);
 }
 
 .badge {

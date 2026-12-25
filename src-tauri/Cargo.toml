@@ -1,6 +1,6 @@
 [package]
 name = "remindai-v2"
-version = "2.0.0"
+version = "2.0.1"
 description = "RemindAI V2 - desktop AI agent"
 authors = ["PythonnotJava"]
 edition = "2021"

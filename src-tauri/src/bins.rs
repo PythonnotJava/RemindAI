@@ -65,6 +65,7 @@ pub async fn rg_search(
     app: AppHandle,
     workspace: String,
     pattern: String,
+    path: Option<String>,
     glob: Option<String>,
     max_results: Option<usize>,
     case_insensitive: Option<bool>,
@@ -75,27 +76,24 @@ pub async fn rg_search(
         return err("安装包内没有找到 rg.exe".to_string());
     };
     let max = max_results.unwrap_or(80).clamp(1, 500);
-    let mut cmd = String::new();
-    cmd.push_str("& ");
-    cmd.push_str(&ps_quote(&rg.to_string_lossy()));
-    cmd.push_str(" --json --max-filesize 4M --no-config");
+    // 直接传 argv，保留 rg 的 0 / 1 / 2，不让 PowerShell 合并退出码。
+    let ws = PathBuf::from(&workspace);
+    let mut args: Vec<String> = ["--json", "--max-filesize", "4M", "--no-config"]
+        .into_iter()
+        .map(String::from)
+        .collect();
     if case_insensitive.unwrap_or(false) {
-        cmd.push_str(" -i");
+        args.push("-i".into());
     }
     if fixed_strings.unwrap_or(false) {
-        cmd.push_str(" -F");
+        args.push("-F".into());
     }
-    if let Some(c) = context {
-        if c > 0 {
-            cmd.push_str(&format!(" -C {}", c.min(10)));
-        }
+    if let Some(c) = context.filter(|n| *n > 0) {
+        args.extend(["-C".into(), c.min(10).to_string()]);
     }
-    if let Some(g) = glob.as_deref() {
-        if !g.trim().is_empty() {
-            cmd.push_str(&format!(" -g {}", ps_quote(g)));
-        }
+    if let Some(g) = glob.filter(|s| !s.trim().is_empty()) {
+        args.extend(["-g".into(), g]);
     }
-    // 常见的噪音目录直接跳过，省得每次都写进结果
     for skip in [
         "!node_modules",
         "!target",
@@ -105,16 +103,19 @@ pub async fn rg_search(
         "!venv",
         "!__pycache__",
     ] {
-        cmd.push_str(&format!(" -g {}", ps_quote(skip)));
+        args.extend(["-g".into(), skip.into()]);
     }
-    cmd.push_str(&format!(" --max-count {}", max));
-    cmd.push_str(&format!(" -- {}", ps_quote(&pattern)));
-    cmd.push(' ');
-    cmd.push_str(&ps_quote(&workspace));
-
-    let ws = PathBuf::from(&workspace);
+    // 多取一条才能区分“刚好命中 max 条”和“确实截断”。
+    args.extend([
+        "--max-count".into(),
+        (max + 1).to_string(),
+        "--".into(),
+        pattern,
+    ]);
     let out = tauri::async_runtime::spawn_blocking(move || {
-        crate::proc::exec(&ws, &cmd, 30_000)
+        let target = search_target(&ws, path.as_deref().unwrap_or("."))?;
+        args.push(target.to_string_lossy().into_owned());
+        crate::proc::exec_program(&rg.to_string_lossy(), &args, 30_000)
     })
     .await;
 
@@ -124,22 +125,55 @@ pub async fn rg_search(
         Err(e) => return err(format!("搜索失败：{e}")),
     };
 
-    if exec.exit_code != 0 && exec.exit_code != 1 {
-        // rg 用 1 表示"没找到"，其它非 0 才是错误
-        return err(format!(
-            "rg 退出码 {}：{}",
-            exec.exit_code,
-            exec.stderr.trim().chars().take(400).collect::<String>()
-        ));
-    }
+    summarize_search(exec, &workspace, max)
+}
 
+fn search_target(ws: &Path, relative: &str) -> Result<PathBuf, String> {
+    let raw = Path::new(relative);
+    if raw.has_root()
+        || raw
+            .components()
+            .any(|c| matches!(c, std::path::Component::Prefix(_)))
+    {
+        return Err("path 请填写工作区内的相对路径".into());
+    }
+    let target = crate::fs_ops::resolve(ws, relative).map_err(|e| e.to_string())?;
+    let root = ws
+        .canonicalize()
+        .map_err(|e| format!("无法打开工作区：{e}"))?;
+    let real = target
+        .canonicalize()
+        .map_err(|e| format!("无法打开搜索路径 {relative}：{e}"))?;
+    if !real.starts_with(root) || !(real.is_file() || real.is_dir()) {
+        return Err("搜索目标必须是工作区内的文件或目录".into());
+    }
+    Ok(target)
+}
+
+fn summarize_search(
+    exec: crate::proc::ExecOut,
+    workspace: &str,
+    max: usize,
+) -> ApiResult<serde_json::Value> {
+    if exec.timed_out {
+        return err("rg 搜索超时，请缩小 path 或 glob 范围".into());
+    }
+    let mut truncated = exec.output_still_open;
     let mut hits: Vec<RgHit> = Vec::new();
+    let mut context_lines: Vec<RgHit> = Vec::new();
     for line in exec.stdout.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            truncated = true;
             continue;
         };
-        if v.get("type").and_then(|t| t.as_str()) != Some("match") {
-            continue;
+        let is_context = match v["type"].as_str() {
+            Some("context") => true,
+            Some("match") => false,
+            _ => continue,
+        };
+        if !is_context && hits.len() >= max {
+            truncated = true;
+            break;
         }
         let data = &v["data"];
         let path = data["path"]["text"]
@@ -152,25 +186,97 @@ pub async fn rg_search(
             .map(|s| s.trim_end().to_string())
             .unwrap_or_default();
         let rel = Path::new(&path)
-            .strip_prefix(&workspace)
+            .strip_prefix(workspace)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or(path);
-        hits.push(RgHit {
+        let rows = if is_context {
+            &mut context_lines
+        } else {
+            &mut hits
+        };
+        rows.push(RgHit {
             path: rel,
             line: lineno,
             text,
         });
-        if hits.len() >= max {
-            break;
+    }
+    let warning = exec.stderr.trim().chars().take(500).collect::<String>();
+    let partial = !matches!(exec.exit_code, 0 | 1) || !warning.is_empty();
+    if hits.is_empty() && (partial || truncated || exec.exit_code != 1) {
+        return err(format!(
+            "rg 搜索失败或输出不完整（exit {}）：{}。请检查路径、正则或缩小搜索范围",
+            exec.exit_code, warning
+        ));
+    }
+    let status = if partial {
+        "partial"
+    } else if truncated {
+        "truncated"
+    } else if hits.is_empty() {
+        "no_match"
+    } else {
+        "success"
+    };
+    ok(serde_json::json!({
+        "engine": "rg", "exit_code": exec.exit_code, "status": status,
+        "context_lines": context_lines,
+        "hits": hits, "count": hits.len(), "truncated": truncated, "stderr": warning,
+    }))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    const ROW: &str = r#"{"type":"match","data":{"path":{"text":"src/a.rs"},"line_number":1,"lines":{"text":"abc"}}}"#;
+
+    fn output(code: i32, stdout: &str) -> crate::proc::ExecOut {
+        crate::proc::ExecOut {
+            stdout: stdout.into(),
+            stderr: String::new(),
+            exit_code: code,
+            timed_out: false,
+            duration_ms: 1,
+            output_still_open: false,
         }
     }
 
-    ok(serde_json::json!({
-        "engine": "rg",
-        "hits": hits,
-        "count": hits.len(),
-        "truncated": hits.len() >= max,
-    }))
+    #[test]
+    fn distinguishes_empty_search_errors_and_timeout() {
+        let empty = summarize_search(output(1, ""), ".", 1).data.unwrap();
+        assert_eq!(empty["status"], "no_match");
+        assert_eq!(empty["exit_code"], 1);
+        assert!(!summarize_search(output(2, ""), ".", 1).ok);
+        let mut timeout = output(1, "");
+        timeout.timed_out = true;
+        assert!(!summarize_search(timeout, ".", 1).ok);
+    }
+
+    #[test]
+    fn counts_only_matches_and_reports_incomplete_output() {
+        let rows = format!("{}\n{ROW}", ROW.replace("match", "context"));
+        let exact = summarize_search(output(0, &rows), ".", 1).data.unwrap();
+        assert_eq!(exact["status"], "success");
+        assert_eq!(exact["count"], 1);
+        assert_eq!(exact["context_lines"][0]["text"], "abc");
+        let extra = format!("{ROW}\n{ROW}");
+        assert_eq!(
+            summarize_search(output(0, &extra), ".", 1).data.unwrap()["status"],
+            "truncated"
+        );
+        assert_eq!(
+            summarize_search(output(2, ROW), ".", 1).data.unwrap()["status"],
+            "partial"
+        );
+    }
+
+    #[test]
+    fn restricts_target_to_workspace() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(search_target(root, "src").is_ok());
+        assert!(search_target(root, "src/bins.rs").is_ok());
+        assert!(search_target(root, "../package.json").is_err());
+        assert!(search_target(root, "src/*.rs").is_err());
+    }
 }
 
 /// 用随包的 rtk 跑命令，输出已经过它的 token 压缩。

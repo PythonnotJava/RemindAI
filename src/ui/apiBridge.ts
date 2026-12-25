@@ -284,6 +284,8 @@ async function handle(
                   baseUrl: card.baseUrl,
                   apiKey: card.apiKey,
                   modelId: card.modelId,
+                  contextWindow: card.contextWindow,
+                  maxOutputTokens: card.maxOutputTokens,
                 },
                 head,
                 fid,

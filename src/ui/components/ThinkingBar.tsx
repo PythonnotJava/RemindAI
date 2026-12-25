@@ -4,22 +4,11 @@
 // 长任务里模型可能连续调十几次工具、几十秒不吐字，
 // 没有这个控件用户会以为卡死了。
 
-import { useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useT } from '@/ui/i18n';
 
-export function ThinkingBar() {
+export function ThinkingBar({ label: phase, seconds }: { label: string; seconds: number }) {
   const t = useT();
-  const [seconds, setSeconds] = useState(0);
-
-  // 组件只在 running 时挂载，所以挂载时刻就是这一轮的开始
-  useEffect(() => {
-    const started = Date.now();
-    const id = window.setInterval(() => {
-      setSeconds(Math.floor((Date.now() - started) / 1000));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, []);
 
   const label =
     seconds < 60
@@ -32,7 +21,7 @@ export function ThinkingBar() {
   return (
     <div className="thinking-bar" aria-live="polite">
       <Loader2 size={13} className="spin" />
-      <span>{t('chat.thinking')}</span>
+      <span>{phase}</span>
       <span className="thinking-time mono">{label}</span>
     </div>
   );
