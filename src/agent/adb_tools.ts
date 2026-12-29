@@ -10,7 +10,7 @@
 // 截图落进工作区后走现有 images 管线 —— 模型卡勾了「支持图片」就能直接看手机屏。
 
 import type { ToolPlugin } from '@/core/types';
-import { api, call } from '@/ui/api';
+import { api, call, callForeground } from '@/ui/api';
 import { outputPathIn, stripExtendedPrefix } from '@/core/paths';
 import { modelImageFromPath } from '@/core/model_image';
 
@@ -99,8 +99,8 @@ async function savedUnlockPin(): Promise<string> {
 }
 
 /** `adb [-s serial] <argv…>` */
-const adbRun = (serial: string | null, argv: string[], timeoutMs?: number) =>
-  call<AdbExecOut>('adb_run', { serial, argv, timeoutMs: timeoutMs ?? null });
+const adbRun = (signal: AbortSignal, serial: string | null, argv: string[], timeoutMs?: number) =>
+  callForeground<AdbExecOut>('adb_run', { serial, argv, timeoutMs: timeoutMs ?? null }, signal);
 
 function fail(error: string, message: string, hint?: string) {
   return {
@@ -174,7 +174,7 @@ const adbScreenshot: ToolPlugin = {
       // 先确保亮屏且已解锁（睡着时截出来是黑的/锁屏）—— 解锁失败也照截，只是带警告
       let gate: { ok: boolean; auto?: string[]; needsPin?: boolean; state?: AdbUiState } = { ok: true };
       try {
-        gate = await ensureReady(serial);
+        gate = await ensureReady(ctx.signal, serial);
       } catch {
         gate = { ok: true };
       }
@@ -265,6 +265,7 @@ interface UnlockOutcome {
  * 最多两轮。PIN 永远不进返回值（steps 里只有动作名）。
  */
 async function unlockNow(
+  signal: AbortSignal,
   serial: string | null,
   pinArg?: string,
   st0?: AdbUiState,
@@ -277,7 +278,7 @@ async function unlockNow(
 
   // 1. 息屏 → 唤醒（keyevent 224 走完会停在锁屏，还得解锁）
   if (st.asleep) {
-    await adbRun(serial, ['shell', 'input keyevent 224'], 15_000);
+    await adbRun(signal, serial, ['shell', 'input keyevent 224'], 15_000);
     steps.push('唤醒 keyevent 224');
     await sleep(600);
     st = await readUiState(serial);
@@ -298,7 +299,7 @@ async function unlockNow(
 
   // 2. 最多试两轮：上滑拉出 PIN 键盘 → 输 PIN → 确认
   for (let attempt = 0; attempt < 2 && st.keyguard; attempt++) {
-    await adbRun(serial, swipeUp, 15_000);
+    await adbRun(signal, serial, swipeUp, 15_000);
     steps.push(`上滑（第 ${attempt + 1} 次）`);
     await sleep(600);
     st = await readUiState(serial);
@@ -307,10 +308,10 @@ async function unlockNow(
     if (!pin) {
       return { unlocked: false, already: false, needsPin: true, steps, state: st };
     }
-    await adbRun(serial, ['shell', `input text '${pin}'`], 15_000);
+    await adbRun(signal, serial, ['shell', `input text '${pin}'`], 15_000);
     steps.push('输入 PIN');
     await sleep(250);
-    await adbRun(serial, ['shell', 'input keyevent 66'], 15_000);
+    await adbRun(signal, serial, ['shell', 'input keyevent 66'], 15_000);
     steps.push('确认 keyevent 66');
     await sleep(800);
     st = await readUiState(serial);
@@ -331,7 +332,7 @@ async function unlockNow(
  * 为什么要自动做：跑 UI 测试时手机几秒就息屏，模型不可能每一步都先查一次状态；
  * 睡着的时候点一下等于点黑屏（或者点在锁屏上），白烧一轮还容易误判成「按钮没反应」。
  */
-async function ensureReady(serial: string | null): Promise<{
+async function ensureReady(signal: AbortSignal, serial: string | null): Promise<{
   ok: boolean;
   auto?: string[];
   needsPin?: boolean;
@@ -344,7 +345,7 @@ async function ensureReady(serial: string | null): Promise<{
     return { ok: true }; // 状态都读不到就别拦着，让后面的命令自己报错
   }
   if (!st.asleep && !st.keyguard) return { ok: true, state: st };
-  const u = await unlockNow(serial, undefined, st);
+  const u = await unlockNow(signal, serial, undefined, st);
   if (u.unlocked) return { ok: true, auto: u.steps, state: u.state };
   return { ok: false, auto: u.steps, needsPin: u.needsPin, state: u.state };
 }
@@ -378,13 +379,13 @@ const adbUnlock: ToolPlugin = {
       },
     },
   },
-  async execute(args) {
+  async execute(args, ctx) {
     const serial = serialOf(args);
     try {
-      const u = await unlockNow(serial, typeof args.pin === 'string' ? args.pin : undefined);
+      const u = await unlockNow(ctx.signal, serial, typeof args.pin === 'string' ? args.pin : undefined);
       let steps = u.steps;
       if (args.stay_on === true) {
-        await adbRun(serial, ['shell', 'svc power stayon true'], 15_000);
+        await adbRun(ctx.signal, serial, ['shell', 'svc power stayon true'], 15_000);
         steps = [...steps, '屏幕常亮 svc power stayon true'];
       }
       return {
@@ -434,11 +435,11 @@ const adbUi: ToolPlugin = {
       },
     },
   },
-  async execute(args) {
+  async execute(args, ctx) {
     const serial = serialOf(args);
     try {
       // 锁屏上 dump 出来的是锁屏的控件（会把模型带偏）→ 先确认亮屏已解锁
-      const gate = await ensureReady(serial);
+      const gate = await ensureReady(ctx.signal, serial);
       if (!gate.ok) {
         return fail('SCREEN_LOCKED', '手机还在锁屏/息屏，读不到 App 的控件', lockedHint(gate));
       }
@@ -506,11 +507,11 @@ const adbShell: ToolPlugin = {
       required: ['command'],
     },
   },
-  async execute(args) {
+  async execute(args, ctx) {
     const command = String(args.command ?? '').trim();
     if (!command) return fail('INVALID_ARGS', 'command 不能为空');
     try {
-      const out = await adbRun(
+      const out = await adbRun(ctx.signal,
         serialOf(args),
         ['shell', command],
         typeof args.timeout_ms === 'number' ? args.timeout_ms : 60_000,
@@ -550,7 +551,7 @@ const adbTap: ToolPlugin = {
       required: ['x', 'y'],
     },
   },
-  async execute(args) {
+  async execute(args, ctx) {
     const x = Number(args.x);
     const y = Number(args.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
@@ -559,9 +560,9 @@ const adbTap: ToolPlugin = {
     const serial = serialOf(args);
     try {
       // 睡着/锁屏时点下去等于点黑屏 —— 先自动唤醒+解锁（设过 PIN 才解得开）
-      const gate = await ensureReady(serial);
+      const gate = await ensureReady(ctx.signal, serial);
       if (!gate.ok) return fail('SCREEN_LOCKED', '手机还在锁屏/息屏，没法点屏', lockedHint(gate));
-      const out = await adbRun(
+      const out = await adbRun(ctx.signal,
         serial,
         ['shell', `input tap ${Math.round(x)} ${Math.round(y)}`],
         15_000,
@@ -600,7 +601,7 @@ const adbSwipe: ToolPlugin = {
       required: ['x1', 'y1', 'x2', 'y2'],
     },
   },
-  async execute(args) {
+  async execute(args, ctx) {
     const n = (k: string) => Number(args[k]);
     if (!['x1', 'y1', 'x2', 'y2'].every((k) => Number.isFinite(n(k)))) {
       return fail('INVALID_ARGS', 'x1 / y1 / x2 / y2 必须是数字');
@@ -608,9 +609,9 @@ const adbSwipe: ToolPlugin = {
     const ms = Number.isFinite(n('ms')) ? Math.max(1, Math.round(n('ms'))) : 300;
     const serial = serialOf(args);
     try {
-      const gate = await ensureReady(serial);
+      const gate = await ensureReady(ctx.signal, serial);
       if (!gate.ok) return fail('SCREEN_LOCKED', '手机还在锁屏/息屏，没法滑动', lockedHint(gate));
-      const out = await adbRun(
+      const out = await adbRun(ctx.signal,
         serial,
         [
           'shell',
@@ -651,7 +652,7 @@ const adbKey: ToolPlugin = {
       required: ['key'],
     },
   },
-  async execute(args) {
+  async execute(args, ctx) {
     const key = String(args.key ?? '').trim();
     if (!/^(\d{1,4}|KEYCODE_[A-Z0-9_]+)$/i.test(key)) {
       return fail('INVALID_ARGS', 'key 是数字 keycode（如 4）或 KEYCODE_HOME 这样的名字');
@@ -662,9 +663,9 @@ const adbKey: ToolPlugin = {
       const isWakeKey = /^(224|KEYCODE_WAKEUP|26|KEYCODE_POWER|82|KEYCODE_MENU)$/i.test(key);
       const gate: { ok: boolean; auto?: string[]; needsPin?: boolean } = isWakeKey
         ? { ok: true }
-        : await ensureReady(serial);
+        : await ensureReady(ctx.signal, serial);
       if (!gate.ok) return fail('SCREEN_LOCKED', '手机还在锁屏/息屏，按键前需要先解开', lockedHint(gate));
-      const out = await adbRun(serial, ['shell', `input keyevent ${key}`], 15_000);
+      const out = await adbRun(ctx.signal, serial, ['shell', `input keyevent ${key}`], 15_000);
       return {
         ok: out.exit_code === 0 && !out.timed_out,
         content: JSON.stringify({
@@ -791,7 +792,7 @@ const adbInstall: ToolPlugin = {
 
       // ── 2. 装 ──
       const argv = apks.length > 1 ? ['install-multiple', '-r', ...apks] : ['install', '-r', apks[0]!];
-      let out = await adbRun(serial, argv, timeout);
+      let out = await adbRun(ctx.signal, serial, argv, timeout);
       const textOf = (o: AdbExecOut) => `${o.stdout}\n${o.stderr}`;
       let reinstalled = false;
       let hint = '';
@@ -809,8 +810,8 @@ const adbInstall: ToolPlugin = {
           }
         }
         if (args.reinstall === true && pkg) {
-          await adbRun(serial, ['uninstall', pkg], 60_000);
-          out = await adbRun(serial, argv, timeout);
+          await adbRun(ctx.signal, serial, ['uninstall', pkg], 60_000);
+          out = await adbRun(ctx.signal, serial, argv, timeout);
           reinstalled = true;
         } else if (!args.reinstall && pkg) {
           hint = `签名冲突（包名 ${pkg}）：加 reinstall:true 会先卸载再装（清数据），或先 adb_shell "pm uninstall ${pkg}"`;
@@ -837,7 +838,7 @@ const adbInstall: ToolPlugin = {
         const startArgv = act
           ? ['shell', `am start -n ${pkg}/${act}`]
           : ['shell', `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`];
-        const l = await adbRun(serial, startArgv, 30_000);
+        const l = await adbRun(ctx.signal, serial, startArgv, 30_000);
         launch = `${l.stdout}${l.stderr}`.trim().slice(0, 400);
       } else if (success && args.launch === true && !pkg) {
         launch = '（装好了，但没拿到包名 —— 不知道启动哪个；填 package 或看 aapt 有没有装）';
@@ -889,11 +890,11 @@ const adbLogcat: ToolPlugin = {
       },
     },
   },
-  async execute(args) {
+  async execute(args, ctx) {
     const lines = Math.max(1, Math.min(2000, Number(args.lines) || 200));
     const filter = typeof args.filter === 'string' ? args.filter.trim().toLowerCase() : '';
     try {
-      const out = await adbRun(serialOf(args), ['logcat', '-d', '-t', String(lines)], 30_000);
+      const out = await adbRun(ctx.signal, serialOf(args), ['logcat', '-d', '-t', String(lines)], 30_000);
       let text = out.stdout ?? '';
       if (filter) {
         text = text

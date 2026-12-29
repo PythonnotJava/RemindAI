@@ -87,14 +87,22 @@ export async function speakWithEngine(text: string): Promise<SpeakResult> {
       } else {
         stopTts();
         // 交给 Rust 原生播放：webview 的 <audio> 在这环境解不了音频源
-        await call('play_audio', { path: got.path });
+        // 已合成的语音播放失败时不重复请求收费的合成接口。
+        try {
+          await call('play_audio', { path: got.path });
+        } catch (e) {
+          volcanoError = e instanceof Error ? e.message : String(e);
+          break;
+        }
         return { ok: true };
       }
     } catch (e) {
       volcanoError = e instanceof Error ? e.message : String(e);
     }
 
-    if (attempt === 1) await new Promise((r) => setTimeout(r, 500));
+    if (!/HTTP (429|502|503|504)\b|tls connection init failed|connection refused|dns/i.test(volcanoError)
+        || /certificate|证书/i.test(volcanoError)) break;
+    if (attempt === 1) await new Promise((r) => setTimeout(r, 1500));
   }
 
   // 火山彻底不可用时退回系统语音：宁可音色差一点，也比点了没声强。

@@ -10,6 +10,7 @@ import { useEffect, useRef } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useApp } from '@/state/store';
+import { backgroundRecovery } from '@/agent/network_recovery';
 import { runAgent } from '@/agent/loop';
 import {
   compactMessages,
@@ -262,6 +263,7 @@ async function handle(
   try {
     for await (const ev of runAgent(
       {
+        networkRecovery: backgroundRecovery('api:' + req.request_id, () => useApp.getState().settings.networkRecovery !== false),
         protocol: card.protocol,
         baseUrl: card.baseUrl,
         apiKey: card.apiKey,
@@ -286,9 +288,11 @@ async function handle(
                   modelId: card.modelId,
                   contextWindow: card.contextWindow,
                   maxOutputTokens: card.maxOutputTokens,
+                  networkRecovery: useApp.getState().settings.networkRecovery,
                 },
                 head,
                 fid,
+                ac.signal,
               ),
           });
         },

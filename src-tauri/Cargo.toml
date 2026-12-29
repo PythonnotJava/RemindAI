@@ -1,6 +1,6 @@
 [package]
 name = "remindai-v2"
-version = "2.0.1"
+version = "2.0.2"
 description = "RemindAI V2 - desktop AI agent"
 authors = ["PythonnotJava"]
 edition = "2021"
@@ -38,6 +38,7 @@ tauri-plugin-single-instance = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 thiserror = "2"
 
 # SQLite：会话、消息、记忆、知识库、MCP、日志的统一存储。

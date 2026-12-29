@@ -235,7 +235,7 @@ describe('完整历史分支', () => {
     expect(useApp.getState().sessions.find(s => s.id === first)?.forkMemo).toEqual(memo);
   });
 
-  it('跨多级分支按顺序恢复，后续追加互不影响，根会话删除时整棵树一起删除', async () => {
+  it('从分支继续会平级分配编号，历史仍按来源顺序冻结，删除原会话时全部移除', async () => {
     seedDisk([msg('u', 'user', '根')]);
     await useApp.getState().bootstrap();
     const app = useApp.getState();
@@ -244,7 +244,22 @@ describe('完整历史分支', () => {
     const b = (await app.createBranch(a))!;
     app.appendMessageTo(SID, msg('new', 'user', '不继承'));
     expect(read(b).messages.map(m => m.content)).toEqual(['根', '分支']);
-    expect(sessionTree(useApp.getState().sessions).map(x => x.depth)).toEqual([0, 1, 2]);
+    const c = (await app.createBranch(b))!;
+    const d = (await app.createBranch(SID))!;
+    const rows = sessionTree(useApp.getState().sessions);
+    expect(rows.map(x => x.depth)).toEqual([0, 1, 1, 1, 1]);
+    expect(rows.slice(1).map(({ session: s }) => [s.id, s.parentId, s.branchIndex])).toEqual([
+      [a, SID, 1], [b, SID, 2], [c, SID, 3], [d, SID, 4],
+    ]);
+    expect(read(d).messages.map(m => m.content)).toEqual(['根', '不继承']);
+    await app.selectSession(a);
+    app.updateMessage('a1', { content: '修改分支' });
+    await vi.waitFor(() => {
+      expect(JSON.parse(slots.get('messages') ?? '{}')[archiveKey(a)]).toHaveLength(1);
+    });
+    await app.bootstrap();
+    expect(read(c).messages.map(m => m.content)).toEqual(['根', '分支']);
+    expect(read(b).messages.map(m => m.content)).toEqual(['根', '分支']);
     await app.deleteSession(SID);
     expect(useApp.getState().sessions).toEqual([]);
     expect(useApp.getState().activeSessionId).toBeNull();

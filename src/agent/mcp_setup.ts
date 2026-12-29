@@ -3,7 +3,7 @@
 // 之前这段逻辑只写在 ChatPage 里，在线服务那边完全没有 MCP 能力。
 // 抄一份过去就会走样（改一边忘一边），所以抽成模块两边都调。
 
-import { call } from '@/ui/api';
+import { call, callForeground } from '@/ui/api';
 import { dbg } from '@/core/debug';
 import { buildToolNamespace, type McpToolDef } from '@/mcp/client';
 import {
@@ -110,14 +110,18 @@ export async function setupMcp(opts: SetupMcpOptions): Promise<McpSetupResult> {
   if (usable.length === 0) return empty;
 
   const builtinNames = new Set(registry.definitions().map((d) => d.name));
+  for (const name of ['mcp_activate', 'plugin_test_install', 'mcp_test_install']) builtinNames.add(name);
+  for (const server of usable) {
+    for (const tool of server.tools) if (tool.name.startsWith('plugin__')) builtinNames.add(tool.name);
+  }
   const exposedNames = buildToolNamespace(usable, builtinNames);
 
   const conns: McpConnectionSnapshot[] = usable.map((sv) => ({
     serverId: sv.id,
     serverName: sv.name,
     tools: sv.tools,
-    call: (toolName, args) =>
-      call<string>('mcp_call_tool', { serverId: sv.id, toolName, arguments: args }),
+    call: (toolName, args, signal) =>
+      callForeground<string>('mcp_call_tool', { serverId: sv.id, toolName, arguments: args }, signal),
   }));
 
   // 目录只放名字和一句话，避免把全部 schema 塞进上下文
@@ -151,9 +155,11 @@ export async function setupMcp(opts: SetupMcpOptions): Promise<McpSetupResult> {
     createMcpActivateTool(
       conns,
       (serverId) => {
-        opts.onActivate?.(serverId);
-        if (active.has(serverId)) return;
+        // onActivate can mutate the same Set. Capture activation state first.
+        const already = active.has(serverId);
         active.add(serverId);
+        opts.onActivate?.(serverId);
+        if (already) return;
         const only = conns.filter((c) => c.serverId === serverId);
         for (const t of createMcpTools(only, exposedNames, [serverId])) {
           registry.register(t);

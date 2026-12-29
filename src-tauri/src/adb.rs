@@ -144,6 +144,10 @@ pub fn devices() -> Result<Vec<AdbDevice>, String> {
 
 /// 跑一条 adb 命令：`adb [-s serial] <argv…>`，返回文本结果（头尾保留）。
 pub fn run(serial: Option<&str>, argv: &[String], timeout_ms: u64) -> Result<ExecOut, String> {
+    run_for(&crate::foreground::Job::default(), serial, argv, timeout_ms)
+}
+
+pub fn run_for(job: &crate::foreground::Job, serial: Option<&str>, argv: &[String], timeout_ms: u64) -> Result<ExecOut, String> {
     let exe = require_adb()?;
     let mut args: Vec<String> = Vec::new();
     if let Some(s) = serial.map(str::trim).filter(|s| !s.is_empty()) {
@@ -151,7 +155,7 @@ pub fn run(serial: Option<&str>, argv: &[String], timeout_ms: u64) -> Result<Exe
         args.push(s.to_string());
     }
     args.extend(argv.iter().cloned());
-    crate::proc::exec_program(&exe, &args, timeout_ms)
+    crate::proc::exec_program_for(job, &exe, &args, timeout_ms)
 }
 
 /// 抓手机屏幕：`adb exec-out screencap -p` → PNG 字节 → 落盘。

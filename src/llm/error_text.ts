@@ -8,6 +8,7 @@
 
 export type LlmErrorKind =
   | 'network'
+  | 'interrupted'
   | 'auth'
   | 'rate'
   | 'context'
@@ -34,11 +35,14 @@ function stripNoise(message: string): string {
 export function classifyLlmError(raw: string): LlmErrorInfo {
   const detail = stripNoise(raw ?? '');
   const s = detail.toLowerCase();
-
-  // 循环层的兜底报错：连续无进展 / 空回复（loop.ts 的 stall 重试 3 次用完了）
   if (/没有进展|空回复|stall_retry|已自动重试/.test(detail)) {
     return { kind: 'stalled', detail };
   }
+  if (/timeout|timed out|etimedout|deadline|连接超时|网关超时|504/.test(s)) {
+    return { kind: 'timeout', detail };
+  }
+  if (/读取响应失败|close_notify|响应传输中断/.test(s)) return { kind: 'interrupted', detail };
+
 
   if (/tls|ssl|certificate|connection (failed|reset|refused|aborted|closed)|econnreset|econnrefused|enotfound|dns|unexpected end of file|socket hang up|failed to fetch|network ?error|网络/.test(s)) {
     return { kind: 'network', detail };
@@ -51,9 +55,6 @@ export function classifyLlmError(raw: string): LlmErrorInfo {
   }
   if (/context (length|window)|maximum context|too many tokens|prompt is too long|上下文/.test(s)) {
     return { kind: 'context', detail };
-  }
-  if (/timeout|timed out|etimedout|deadline|网关超时|504/.test(s)) {
-    return { kind: 'timeout', detail };
   }
   if (/\b5\d\d\b|internal server|bad gateway|service unavailable|502|503/.test(s)) {
     return { kind: 'server', detail };

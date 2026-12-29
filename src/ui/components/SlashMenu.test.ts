@@ -48,3 +48,21 @@ describe('/archify-draw', () => {
     expect(cmd.hintKey).toBe('slash.archifyMissing');
   });
 });
+
+describe('本地扩展和版本命令', () => {
+  it.each(['mcp', 'plugin'])('%s 安装流程必须包含可执行的自测工具', (kind) => {
+    const name = kind + '-cti';
+    const c = buildCommands([], true).find(s => s.name === name)!;
+    expect(c.expand!('demo')).toContain('demo');
+    expect(c.expand!('demo')).toContain(kind + '_test_install');
+    expect(c.expand!('demo')).toContain('无需用 skill_read 查找同名技能');
+    expect(buildCommands([], false).find(s => s.name === name)?.disabled).toBe(true);
+  });
+  it('版本切换和停用插件不展开成给模型的提示', () => {
+    for (const name of ['self-update', 'self-rollback', 'plugin-remove']) {
+      const command = buildCommands([], false).find(s => s.name === name)!;
+      expect(command.localAction).toBe(name);
+      expect(command.expand).toBeUndefined();
+    }
+  });
+});

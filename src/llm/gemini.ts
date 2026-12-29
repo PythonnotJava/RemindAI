@@ -177,6 +177,10 @@ export async function* streamGemini(req: LlmRequest): AsyncGenerator<LlmStreamEv
     }
   }
 
+  if (req.agentAttempt && !finishSeen) throw new Error('读取响应失败：流提前结束，缺少完成标记');
+  if (req.agentAttempt && toolCalls.length && finishReason === 'MAX_TOKENS') {
+    throw new Error('工具参数超过输出上限，已阻止执行');
+  }
   yield {
     type: 'done',
     text,

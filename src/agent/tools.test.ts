@@ -401,7 +401,7 @@ describe('搜索结果与 PowerShell 诊断', () => {
     const r = await reg().execute('fs_search', { path: 'crates/src', pattern: 'T', glob: '*.rs', max_results: 15 }, ctx);
     expect(searchApi.rgSearch).toHaveBeenCalledWith('/ws', 'T', expect.objectContaining({
       path: 'crates/src', glob: '*.rs', maxResults: 15,
-    }));
+    }), ctx.signal);
     expect(r.ok).toBe(true);
     expect(JSON.parse(r.content)).toMatchObject({ status: 'no_match', exit_code: 1 });
   });

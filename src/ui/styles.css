@@ -149,6 +149,21 @@ select:focus {
   flex-shrink: 0;
 }
 
+/* Let just the tab list scroll at high zoom. The notice popover must stay outside. */
+.nav-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.nav-tabs .nav-item { flex-shrink: 0; }
+@media (max-height: 755px) {
+  .nav-tabs { gap: 2px; }
+  .nav-tabs .nav-item { height: 43px; }
+}
+
 /* 应用标志：用 V1 的原版 logo（粉色章鱼），
    和任务栏、系统托盘、桌面快捷方式保持同一个形象。
    透明底版 logo：不再垫白底圆角方块（深色主题下白底很扎眼） */
@@ -3678,61 +3693,6 @@ html.theme-switching body {
 .pet-stage-actions .ghost.active {
   color: var(--accent);
   border-color: var(--accent);
-}
-
-/* ─────────────────────────────────────────────────────────────
-   最后的黄昏（Afterglow）—— 移植自 V1 的 LastTwilightTheme
-   配色取自 V1 定义：落日橙 #FF8A65 / 暮霞红 #E57373 /
-   余晖金黄 #FFD54F / 灰紫表面 #424242。
-   设计意图保持一致：灰调承托暖色余晖，暮色渐变，冷暖交织。
-   ───────────────────────────────────────────────────────────── */
-:root[data-theme='twilight'] {
-  /* 表面：中灰带暖调，向下逐层加深 */
-  --bg: #333333;
-  --bg-elev: #424242;
-  --bg-elev2: #4a4a4a;
-  --border: #616161;
-
-  /* 文字：亮白像余晖里的云层，次级用浅灰 */
-  --text: #fafafa;
-  --text-dim: #bdbdbd;
-  --text-faint: #8f8f8f;
-
-  /* 主色：落日橙；次级色留给暮霞红 */
-  --accent: #ff8a65;
-  --accent-dim: #e57373;
-
-  --ok: #7fc08a;
-  --warn: #ffd54f;
-  --err: #e53935;
-}
-
-/* 暮色渐变：从暖灰过渡到深灰，别用纯色底板 */
-:root[data-theme='twilight'] body {
-  background:
-    radial-gradient(1200px 600px at 15% -10%, rgba(255, 138, 101, 0.16), transparent 60%),
-    radial-gradient(900px 500px at 90% 0%, rgba(255, 213, 79, 0.1), transparent 55%),
-    linear-gradient(170deg, #3b3331 0%, #333333 45%, #2c2c2c 100%);
-  background-attachment: fixed;
-}
-
-/* 侧栏和输入区给一点暖调，避免整片死灰 */
-:root[data-theme='twilight'] .nav-rail,
-:root[data-theme='twilight'] .chat-head {
-  background: rgba(66, 66, 66, 0.55);
-  backdrop-filter: blur(8px);
-}
-
-/* 强调色元素留一点金色光泽（对应 V1 的 surfaceTint） */
-:root[data-theme='twilight'] .primary {
-  background: linear-gradient(180deg, #ff8a65, #f4703f);
-  border-color: #ff8a65;
-  color: #2b1a14;
-}
-
-:root[data-theme='twilight'] .nav-item.active {
-  background: rgba(255, 138, 101, 0.18);
-  color: #ffb59a;
 }
 
 /* 选中文本右键菜单里的二级子菜单 */

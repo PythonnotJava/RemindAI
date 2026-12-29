@@ -6,9 +6,11 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { useApp } from '@/state/store';
 import { open } from '@tauri-apps/plugin-dialog';
 import type { PermissionMode } from '@/core/types';
+import { enabledThemes, resolveTheme, selectTheme, type ThemeMode } from '@/plugins/themes';
 import { embeddingCard, embeddingCandidates } from '@/memory/embedding_card';
 import { testSearch } from '@/search/service';
-import { checkUpdate } from '@/core/export';
+import { checkUpdate, type UpdateInfo } from '@/core/export';
+import { getVersion } from '@tauri-apps/api/app';
 import { FolderOpen, Loader2, Sparkles } from 'lucide-react';
 
 import { useT } from '@/ui/i18n';
@@ -32,7 +34,7 @@ export const ACCENT_COLORS = [
   { id: 'dusk', hex: '#ff8c42', labelKey: 'settings.accentDusk' },
 ];
 
-const APP_VERSION = '2.0.1';
+const RELEASES_URL = 'https://github.com/PythonnotJava/RemindAI/releases/latest';
 
 export function SettingsPage() {
   const settings = useApp((s) => s.settings);
@@ -130,13 +132,29 @@ export function SettingsPage() {
   } | null>(null);
 
   // ── 关于 / 更新 / 许可 ──
+  const [appVersion, setAppVersion] = useState('…');
+  useEffect(() => {
+    void getVersion().then(setAppVersion).catch(() => setAppVersion('—'));
+  }, []);
+
   const [updateDlg, setUpdateDlg] = useState<
     | { state: 'loading' }
-    | { state: 'latest'; version: string }
-    | { state: 'has'; info: { current: string; latest: string; has_update: boolean; changelog?: string } }
+    | { state: 'latest' | 'has'; info: UpdateInfo }
     | { state: 'error'; message: string }
     | null
   >(null);
+  const releaseUrl = updateDlg?.state === 'has' ? updateDlg.info.url : RELEASES_URL;
+  const runUpdateCheck = async () => {
+    setUpdateDlg({ state: 'loading' });
+    try {
+      const info = await checkUpdate();
+      setAppVersion(info.current);
+      setUpdateDlg({ state: info.has_update ? 'has' : 'latest', info });
+    } catch (e) {
+      setUpdateDlg({ state: 'error', message: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
   const [licOpen, setLicOpen] = useState(false);
 
   const loadDataInfo = useCallback(async () => {
@@ -261,6 +279,17 @@ export function SettingsPage() {
               />
             </div>
           </div>
+          <div className="field">
+            <div>
+              <div className="label">{t('settings.networkRecovery')}</div>
+              <div className="desc">{t('settings.networkRecoveryHint')}</div>
+            </div>
+            <div className="control">
+              <input type="checkbox" aria-label={t('settings.networkRecovery')}
+                checked={settings.networkRecovery !== false}
+                onChange={(e) => void update({ networkRecovery: e.target.checked })} />
+            </div>
+          </div>
         </section>
 
         {/* 手机（Android）：存一次解锁 PIN，adb_unlock 就能自己唤醒+解锁 */}
@@ -312,15 +341,13 @@ export function SettingsPage() {
             <div className="label">{t('settings.theme')}</div>
             <div className="control">
               <select
-                value={settings.themeMode}
-                onChange={(e) =>
-                  void update({
-                    themeMode: e.target.value as 'system' | 'light' | 'dark' | 'twilight',
-                  })
-                }
+                value={resolveTheme(settings)}
+                onChange={(e) => void update(selectTheme(settings, e.target.value as ThemeMode))}
               >
                 <option value="system">{t('settings.themeSystem')}</option>
-                <option value="twilight">{t('settings.themeTwilight')}</option>
+                {enabledThemes(settings.disabledBuiltinPlugins).map(theme => (
+                  <option key={theme.id} value={theme.mode}>{t(theme.nameKey)}</option>
+                ))}
                 <option value="dark">{t('settings.themeDark')}</option>
                 <option value="light">{t('settings.themeLight')}</option>
               </select>
@@ -803,35 +830,16 @@ export function SettingsPage() {
             <img src="/logo.png" alt="RemindAI" width={44} height={44} style={{ borderRadius: 10 }} />
             <div>
               <div className="about-name">RemindAI</div>
-              <div className="about-ver mono">v{APP_VERSION}</div>
+              <div className="about-ver mono">v{appVersion}</div>
             </div>
           </div>
           <div className="field">
             <div>
               <div className="label">{t('settings.version')}</div>
-              <div className="desc">RemindAI V{APP_VERSION}</div>
+              <div className="desc">RemindAI V{appVersion}</div>
             </div>
             <div className="control">
-              <button
-                onClick={() => {
-                  setUpdateDlg({ state: 'loading' });
-                  void (async () => {
-                    try {
-                      const info = await checkUpdate(APP_VERSION);
-                      setUpdateDlg(
-                        info.has_update
-                          ? { state: 'has', info }
-                          : { state: 'latest', version: info.current },
-                      );
-                    } catch (e) {
-                      setUpdateDlg({
-                        state: 'error',
-                        message: e instanceof Error ? e.message : String(e),
-                      });
-                    }
-                  })();
-                }}
-              >
+              <button onClick={runUpdateCheck}>
                 {t('settings.checkUpdate')}
               </button>
             </div>
@@ -926,7 +934,7 @@ export function SettingsPage() {
         </div>
       )}
 
-      {/* 检查更新：三态 */}
+      {/* 检查更新 */}
       {updateDlg && (
         <div className="modal-mask" onClick={() => updateDlg.state !== 'loading' && setUpdateDlg(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -943,7 +951,12 @@ export function SettingsPage() {
             {updateDlg.state === 'latest' && (
               <>
                 <h3 style={{ color: 'var(--ok)' }}>{t('settings.upToDateTitle')}</h3>
-                <div className="modal-desc">{t('settings.upToDate', { v: updateDlg.version })}</div>
+                <div className="modal-desc">
+                  {t('settings.upToDate', {
+                    current: updateDlg.info.current,
+                    latest: updateDlg.info.latest,
+                  })}
+                </div>
               </>
             )}
 
@@ -975,40 +988,16 @@ export function SettingsPage() {
               <button onClick={() => setUpdateDlg(null)} disabled={updateDlg.state === 'loading'}>
                 {t('common.close')}
               </button>
-              {updateDlg.state === 'has' && (
+              {(updateDlg.state === 'has' || updateDlg.state === 'error') && (
                 <button
-                  className="primary"
-                  onClick={() =>
-                    void openUrl('https://github.com/PythonnotJava/RemindAI/releases').catch(
-                      () => undefined,
-                    )
-                  }
+                  className={updateDlg.state === 'has' ? 'primary' : undefined}
+                  onClick={() => void openUrl(releaseUrl).catch((e) => toast('error', String(e)))}
                 >
-                  {t('settings.goDownload')}
+                  {updateDlg.state === 'has' ? t('settings.goDownload') : t('settings.viewRelease')}
                 </button>
               )}
               {updateDlg.state === 'error' && (
-                <button
-                  className="primary"
-                  onClick={() => {
-                    setUpdateDlg({ state: 'loading' });
-                    void (async () => {
-                      try {
-                        const info = await checkUpdate(APP_VERSION);
-                        setUpdateDlg(
-                          info.has_update
-                            ? { state: 'has', info }
-                            : { state: 'latest', version: info.current },
-                        );
-                      } catch (e) {
-                        setUpdateDlg({
-                          state: 'error',
-                          message: e instanceof Error ? e.message : String(e),
-                        });
-                      }
-                    })();
-                  }}
-                >
+                <button className="primary" onClick={runUpdateCheck}>
                   {t('settings.retryUpdate')}
                 </button>
               )}

@@ -10,6 +10,11 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {};
 const storeHook = vi.hoisted(() => ({ settings: '' }));
 
 vi.mock('@/ui/api', () => ({
+  callForeground: async (cmd: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    calls.push({ cmd, args });
+    return handlers[cmd]!(args);
+  },
   call: async (cmd: string, args: Record<string, unknown> = {}) => {
     calls.push({ cmd, args });
     const h = handlers[cmd];

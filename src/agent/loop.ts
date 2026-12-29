@@ -23,7 +23,7 @@ import {
   type ResourceLedger,
 } from './resources';
 import { ContextOverflowError } from '@/llm/types';
-import { streamWithRecovery } from '@/llm/client';
+import { streamAgentTurn, type NetworkRecovery } from './network_recovery';
 import type { LlmProtocol } from '@/core/types';
 import { conflicts, type Footprint } from './tool_conflict';
 import {
@@ -41,6 +41,7 @@ export interface ToolOutcome {
 }
 
 export interface AgentConfig {
+  networkRecovery?: NetworkRecovery;
   onRequestStart?: () => void;
   protocol: LlmProtocol;
   baseUrl: string;
@@ -371,6 +372,7 @@ export async function* runAgent(
   /** 压缩冷却到哪个 turn 为止（state.turn 超过它才再尝试压缩） */
   let compactBlockedUntilTurn = 0;
   let retryInputLimit: number | undefined;
+  const previousEffects = new Map<string, ToolOutcome>();
   /** 上一次追加进历史的账本快照文本 —— 一样就不再追加（避免历史里堆满重复快照） */
   let ledgerSnapshot = '';
 
@@ -594,12 +596,13 @@ export async function* runAgent(
           dropped: Math.max(0, messages.length - outbound.length + 1) };
       }
       let text = '';
-      let reasoning = '';
+      const attempt = { recovered: false };
       let toolCalls: WireToolCall[] = [];
 
       try {
         config.onRequestStart?.();
-        for await (const ev of streamWithRecovery({
+        const recovery = config.networkRecovery;
+        for await (const ev of streamAgentTurn({
           protocol: config.protocol,
           baseUrl: config.baseUrl,
           apiKey: config.apiKey,
@@ -608,12 +611,14 @@ export async function* runAgent(
           tools,
           maxOutputTokens: output,
           signal: opts.signal,
-        })) {
+        }, recovery && { ...recovery, onReconnect: () => {
+          attempt.recovered = true;
+          recovery.onReconnect();
+        } }, available - after)) {
           if (ev.type === 'text') {
             text += ev.text;
             yield { type: 'token', text: ev.text };
           } else if (ev.type === 'reasoning') {
-            reasoning += ev.text;
             yield { type: 'reasoning', text: ev.text };
           } else {
             toolCalls = ev.toolCalls;
@@ -632,7 +637,7 @@ export async function* runAgent(
         }
       } catch (err) {
         const e = err instanceof Error ? err : new Error(String(err));
-        if (e.name === 'AbortError') {
+        if (opts.signal.aborted || e.name === 'AbortError') {
           stopReason = 'user_cancelled';
           break;
         }
@@ -773,9 +778,12 @@ export async function* runAgent(
         args: Record<string, unknown>;
         result?: ToolOutcome;
         durationMs: number;
+        started?: boolean;
+        delivered?: boolean;
       }
 
       const jobs: ToolJob[] = [];
+      const effectKey = (job: ToolJob) => JSON.stringify([job.call.name, job.args]);
       for (const call of toolCalls) {
         if (opts.signal.aborted) break;
         let args: Record<string, unknown> = {};
@@ -796,6 +804,14 @@ export async function* runAgent(
       // 而不是直接中断整个任务。
       for (const job of jobs) {
         if (opts.signal.aborted) break;
+        // 仅在断线恢复的首个工具批次去重，不影响正常轮次主动重复操作。
+        const prior = attempt.recovered ? previousEffects.get(effectKey(job)) : undefined;
+        if (prior) {
+          job.result = prior;
+          yield { type: 'tool_result', callId: job.call.id, name: job.call.name,
+            result: prior.content, ok: prior.ok, durationMs: 0 };
+          continue;
+        }
         if (!config.needsApproval?.(job.call.name)) continue;
 
         yield {
@@ -814,6 +830,7 @@ export async function* runAgent(
           allowed = false;
         }
 
+        if (opts.signal.aborted) break;
         if (!allowed) {
           job.result = {
             ok: false,
@@ -872,9 +889,12 @@ export async function* runAgent(
 
         /** 起一个任务；跑完进 finished 队列并叫醒等待者 */
         const start = (job: ToolJob, fp: Footprint): void => {
+          job.started = true;
           active.set(job, fp);
           void (async () => {
             await runJob(job);
+            // 停止后外部工具可能仍有迟到结果，不能推给下一次运行。
+            if (opts.signal.aborted) return;
             active.delete(job);
             finished.push(job);
             wake?.();
@@ -904,15 +924,23 @@ export async function* runAgent(
           }
 
           if (finished.length === 0) {
-            if (active.size === 0) break; // 没在跑的、也没新的能起了
+            if (active.size === 0 || opts.signal.aborted) break;
+            // 同时等工具完成和用户停止。即使工具忽略 AbortSignal 也能退出。
             await new Promise<void>((resolve) => {
-              wake = resolve;
+              const resume = () => {
+                opts.signal.removeEventListener('abort', resume);
+                wake = null;
+                resolve();
+              };
+              wake = resume;
+              opts.signal.addEventListener('abort', resume, { once: true });
             });
             continue;
           }
 
           const job = finished.shift()!;
           const result = job.result!;
+          job.delivered = true;
           yield {
             type: 'tool_result',
             callId: job.call.id,
@@ -925,6 +953,22 @@ export async function* runAgent(
       };
 
       yield* runPool(queued);
+      if (opts.signal.aborted) {
+        // 只补齐已展示但没有交付结果的卡片。记录中断，避免继续时误判为成功。
+        for (const job of queued) {
+          if (job.delivered) continue;
+          yield {
+            type: 'tool_result', callId: job.call.id, name: job.call.name,
+            result: job.started
+              ? '用户已停止等待，已请求取消。外部操作可能仍在执行，请先核实状态再决定是否重试。'
+              : '用户已停止，此工具未执行。',
+            ok: false, cancelled: true, durationMs: job.durationMs,
+          };
+        }
+        stopReason = 'user_cancelled';
+        break;
+      }
+      previousEffects.clear();
 
       // ── 按原顺序记账、写回上下文 ──
       let progressed = false;
@@ -932,6 +976,12 @@ export async function* runAgent(
       for (const job of jobs) {
         const result = job.result;
         if (!result) continue; // 被中断、还没轮到的
+        if (config.networkRecovery && result.ok) {
+          const fp = fpOf(job);
+          if (fp.exclusive || fp.uses.some(u => u.mode === 'write')) {
+            previousEffects.set(effectKey(job), result);
+          }
+        }
 
         state.toolCallCount++;
         if (!result.ok) failures.push(summarizeToolFailure(job.call.name, result.content));

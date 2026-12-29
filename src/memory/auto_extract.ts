@@ -10,7 +10,7 @@
 //   - 拿不准就不写：prompt 里明确「宁缺毋滥」，返回空数组是完全正常的答案；
 //   - 失败静默（不弹错、不影响对话）—— 记忆是锦上添花，不能拖垮主流程。
 
-import { streamWithRecovery } from '@/llm/client';
+import { bufferedResponse } from '@/llm/buffered';
 import type { LlmTarget } from '@/agent/context';
 import type { EmbeddingConfig } from './embedding';
 
@@ -171,7 +171,7 @@ export async function extractMemoriesFromTurn(
 
   let text = '';
   try {
-    for await (const ev of streamWithRecovery({
+    for await (const ev of bufferedResponse({
       protocol: d.target.protocol,
       baseUrl: d.target.baseUrl,
       apiKey: d.target.apiKey,
@@ -180,9 +180,11 @@ export async function extractMemoriesFromTurn(
       tools: [],
       maxOutputTokens: 512,
       signal: d.signal ?? new AbortController().signal,
-    })) {
+    }, '记忆提取', d.target.networkRecovery !== false)) {
       if (ev.type === 'text') text += ev.text;
-      else break; // 抽取请求不该产生工具调用，遇到就停
+      if (ev.type === 'done' && (ev.finishReason === 'length' || ev.toolCalls.length)) {
+        return { stored: 0, items: [] };
+      }
     }
   } catch {
     return { stored: 0, items: [] }; // 自动抽取失败静默：不打扰用户
@@ -196,6 +198,7 @@ export async function extractMemoriesFromTurn(
   const source = d.userText.trim().slice(0, 160);
   let stored = 0;
   for (const item of items) {
+    if (d.signal?.aborted) break;
     const sup = (item.supersedes ?? []).filter((id) => known.has(id));
     try {
       await store(

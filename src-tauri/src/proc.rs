@@ -6,6 +6,7 @@
 //! - 超时/取消时杀整个进程树（Windows 用 taskkill /T /F）
 //! - 后台任务日志落盘，支持按字节读尾
 
+use crate::foreground::Job as Foreground;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
@@ -111,6 +112,14 @@ struct JobHandle {
 }
 
 impl JobManager {
+    pub(crate) fn has_running(&self) -> bool {
+        let Ok(jobs) = self.jobs.lock() else { return true };
+        jobs.values().any(|job| match job.child.lock() {
+            Ok(mut child) => !matches!(child.try_wait(), Ok(Some(_))),
+            Err(_) => true,
+        })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -141,12 +150,13 @@ fn shell_command(command: &str, cwd: &Path) -> Command {
 }
 
 pub fn exec(
+    job: &Foreground,
     cwd: &Path,
     command: &str,
     timeout_ms: u64,
 ) -> Result<ExecOut, String> {
     let cmd = shell_command(command, cwd);
-    run_cmd(cmd, timeout_ms)
+    run_cmd(cmd, timeout_ms, job)
 }
 
 /// 直接跑一个程序（不经 shell，参数按数组传）。
@@ -154,6 +164,10 @@ pub fn exec(
 /// 给 adb 这类工具用：参数里可能有空格、坐标、带引号的 shell 片段 ——
 /// 拼成 shell 字符串是给自己找麻烦（PowerShell 还要再剥一层引号）。这里直接 argv。
 pub fn exec_program(program: &str, args: &[String], timeout_ms: u64) -> Result<ExecOut, String> {
+    exec_program_for(&Foreground::default(), program, args, timeout_ms)
+}
+
+pub fn exec_program_for(job: &Foreground, program: &str, args: &[String], timeout_ms: u64) -> Result<ExecOut, String> {
     let mut c = Command::new(program);
     c.args(args).stdin(Stdio::null());
     #[cfg(windows)]
@@ -161,10 +175,11 @@ pub fn exec_program(program: &str, args: &[String], timeout_ms: u64) -> Result<E
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    run_cmd(c, timeout_ms)
+    run_cmd(c, timeout_ms, job)
 }
 
-fn run_cmd(mut cmd: Command, timeout_ms: u64) -> Result<ExecOut, String> {
+fn run_cmd(mut cmd: Command, timeout_ms: u64, job: &Foreground) -> Result<ExecOut, String> {
+    job.check()?;
     let start = std::time::Instant::now();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("启动失败：{e}"))?;
@@ -215,6 +230,11 @@ fn run_cmd(mut cmd: Command, timeout_ms: u64) -> Result<ExecOut, String> {
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
             Ok(None) => {
+                if job.cancelled() {
+                    kill_tree(&mut child);
+                    let _ = child.wait();
+                    return Err("前台命令已取消".into());
+                }
                 if std::time::Instant::now() >= deadline {
                     timed_out = true;
                     kill_tree(&mut child);
@@ -234,7 +254,7 @@ fn run_cmd(mut cmd: Command, timeout_ms: u64) -> Result<ExecOut, String> {
     // 所以给 1 秒宽限，还没收完就拿已经抓到的部分返回，并标记 output_still_open。
     let grace = std::time::Instant::now() + std::time::Duration::from_millis(1000);
     while !(out_handle.is_finished() && err_handle.is_finished())
-        && std::time::Instant::now() < grace
+        && !job.cancelled() && std::time::Instant::now() < grace
     {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -448,6 +468,7 @@ mod exec_tests {
         // start /b：起一个继承标准句柄的后台 ping，主进程立刻退出
         let t0 = std::time::Instant::now();
         let out = exec(
+            &crate::foreground::Job::default(),
             &cwd,
             r#"cmd /c "start /b ping -n 8 127.0.0.1 & echo done""#,
             30_000,

@@ -107,6 +107,6 @@ export interface UpdateInfo {
 }
 
 /** 检查更新（走 Rust，绕开 WebView 的 CORS） */
-export async function checkUpdate(currentVersion: string): Promise<UpdateInfo> {
-  return call<UpdateInfo>('check_update', { currentVersion });
+export async function checkUpdate(): Promise<UpdateInfo> {
+  return call<UpdateInfo>('check_update');
 }

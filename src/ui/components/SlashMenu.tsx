@@ -26,6 +26,7 @@ export interface SlashCommand {
   requiresDescription?: boolean;
   icon: 'skill' | 'subagents' | 'clear' | 'compact' | 'archify';
   disabled?: boolean;
+  localAction?: 'self-update' | 'self-rollback' | 'plugin-remove';
 }
 
 /**
@@ -152,6 +153,30 @@ function expandArchifyDraw(description: string, scriptsDir: string): string {
   ].join('\n');
 }
 
+function expandMcpCti(description: string): string {
+  return [
+    '/mcp-cti 是内置安装命令，已展开。直接按以下步骤操作，无需用 skill_read 查找同名技能。请创建、测试并安装 MCP 卡片。需求如下',
+    description,
+    '先查明需求。已有服务器可接入 stdio(command,args,cwd) 或 http/sse(url)，不在对话、工具参数及文件中填写明文密钥。',
+    '新建本地服务时选唯一 id（小写字母开头，限小写、数字和下划线，最多 32 位）。在 .toolshell/_staging/<id>/ 写单文件 main.py 或 main.cjs。',
+    '使用 stdio JSON-RPC，每行一条 JSON，stdout 仅写协议并及时 flush。支持 initialize、notifications/initialized、tools/list、tools/call，返回 content 文本。提供无副作用的自测工具。',
+    '先用合成数据自测。调用 mcp_test_install，提供 id、name、本地服务用 local=python 或 node（已有服务改填 transport 和配置），以及 probe={tool,args,contains}。contains 应是可验证的预期文本。',
+    '测试失败先修复再试，禁止直接改 settings.json。成功后下一步用返回的实际工具名做一次无副作用验证，并报告卡片名和结果。',
+  ].join('\n');
+}
+
+function expandPluginCti(description: string): string {
+  return [
+    '/plugin-cti 是内置安装命令，已展开。直接按以下步骤操作，无需用 skill_read 查找同名技能。请创建、测试并安装全局工具插件。需求如下',
+    description,
+    '选唯一 id（小写字母开头，限小写、数字和下划线，最多 32 位）。在 .toolshell/_staging/<id>/ 写 plugin.json 及 main.py 或 main.cjs。仅单文件，不依赖工作区源码路径。',
+    'plugin.json 样例 {"description":"返回两数之和","runtime":"python","parameters":{"type":"object","properties":{"a":{"type":"number"},"b":{"type":"number"}},"required":["a","b"]},"tests":[{"args":{"a":2,"b":3},"expected":5}]}',
+    'runtime 可为 python 或 node。脚本在当前工作区以用户权限启动，从 stdin 读一个 UTF-8 JSON 对象，只向 stdout 写一个 JSON 值，成功退出码 0。每次最多 30 秒。不要写宿主或凭据。',
+    '提供 1~10 个无副作用、有实际断言的合成用例。调用 plugin_test_install({id})，失败就修复重试。只有用户要求升级同名插件时传 replace=true。',
+    '成功且启用后使用下一步新增的 plugin__<id> 工具做无副作用验证。若升级后仍为停用状态，告知用户在插件页启用。报告名称、自测结果和用途。禁止直接写入安装目录。',
+  ].join('\n');
+}
+
 export function buildCommands(
   skills: SkillLink[],
   hasWorkspace: boolean,
@@ -169,6 +194,26 @@ export function buildCommands(
 
   return [
     ...skillCmds,
+    {
+      name: 'mcp-cti', label: '/mcp-cti', hintKey: 'slash.mcpCti',
+      template: '', expand: expandMcpCti, icon: 'skill', disabled: !hasWorkspace,
+    },
+    {
+      name: 'plugin-cti', label: '/plugin-cti', hintKey: 'slash.pluginCti',
+      template: '', expand: expandPluginCti, icon: 'skill', disabled: !hasWorkspace,
+    },
+    {
+      name: 'plugin-remove', label: '/plugin-remove', hintKey: 'slash.pluginRemove',
+      template: '', localAction: 'plugin-remove', icon: 'clear',
+    },
+    {
+      name: 'self-update', label: '/self-update', hintKey: 'slash.selfUpdate',
+      template: '', localAction: 'self-update', icon: 'compact',
+    },
+    {
+      name: 'self-rollback', label: '/self-rollback', hintKey: 'slash.selfRollback',
+      template: '', localAction: 'self-rollback', icon: 'compact',
+    },
     {
       name: 'skill-cti',
       label: '/skill-cti',

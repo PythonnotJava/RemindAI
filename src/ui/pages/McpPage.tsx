@@ -114,6 +114,16 @@ export function McpPage() {
   const [editing, setEditing] = useState<McpServerConfig | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
+  // The page is kept mounted across tabs. CTI already has a fresh tool list.
+  useEffect(() => {
+    const installed = (event: Event) => {
+      const { id, tools } = (event as CustomEvent<{ id: string; tools: McpToolDef[] }>).detail;
+      setConns(c => ({ ...c, [id]: { serverId: id, tools } }));
+    };
+    window.addEventListener('remindai:mcp-installed', installed);
+    return () => window.removeEventListener('remindai:mcp-installed', installed);
+  }, []);
+
   // 挂载时把「Rust 那边已经连上的服务器」同步过来。
   //
   // 现在启动时会自动连接所有启用中的服务器，连接只存在 Rust 内存里，

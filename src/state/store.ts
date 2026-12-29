@@ -6,7 +6,7 @@
 import { create } from 'zustand';
 import type { Approval } from './chat_task';
 import { clearSummary } from './session_summary';
-import { archiveKey, replaceHistory, sessionTree, versionOf } from './branches';
+import { archiveKey, branchPlacement, replaceHistory, sessionTree, versionOf } from './branches';
 import type {
   AppSettings,
   AgentEvent,
@@ -187,7 +187,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   headlessAutoApprove: false,
   // 无人值守模式默认开：预算用尽自动继续，不用人守着点「继续」
   unattendedMode: true,
+  networkRecovery: true,
   themeMode: 'system',
+  disabledBuiltinPlugins: [],
   locale: 'zh',
   compactionFidelity: 'balanced',
   notifyOnBlur: true,
@@ -265,6 +267,8 @@ async function saveSlot(key: string, value: unknown): Promise<void> {
 
 /** 一个会话的运行时状态 */
 export interface SessionRun {
+  reconnectAt?: number;
+  reconnectAttempt?: number;
   phase?: import('./chat_task').RunPhase;
   runId?: string;
   approval?: Approval | null;
@@ -698,14 +702,7 @@ export const useApp = create<AppState>((set, get) => ({
     ++navigation;
     const parent = get().sessions.find((s) => s.id === parentId);
     if (!parent) return null;
-    // 同父下取最小未用序号（分支不能删，正常就是 1、2、3…递增）
-    const used = new Set(
-      get()
-        .sessions.filter((s) => s.parentId === parentId)
-        .map((s) => s.branchIndex ?? 0),
-    );
-    let n = 1;
-    while (used.has(n)) n++;
+    const { parentId: rootId, branchIndex: n } = branchPlacement(get().sessions, parent);
     const now = new Date().toISOString();
     const s: Session = {
       id: uid(),
@@ -714,7 +711,8 @@ export const useApp = create<AppState>((set, get) => ({
       createdAt: now,
       updatedAt: now,
       modelCardId: parent.modelCardId,
-      parentId,
+      parentId: rootId,
+      ...(parentId !== rootId ? { forkSourceId: parentId } : {}),
       branchIndex: n,
       ...(inheritedSummary !== undefined
         ? { inheritedSummary }
@@ -1059,6 +1057,14 @@ export function recoverMessages(list: Message[], frozen = new Set<string>()): Me
 let messagesCache: Record<string, Message[]> | null = null;
 let messagesWriteChain: Promise<void> = Promise.resolve();
 
+export async function flushChatWrites() {
+  let pending: Promise<void>;
+  do {
+    pending = messagesWriteChain;
+    await pending;
+  } while (messagesWriteChain !== pending);
+}
+
 /**
  * 取某个会话的消息列表。
  *
@@ -1102,3 +1108,22 @@ export const selectWorkspaceSessions = (s: AppState): Session[] =>
   s.sessions
     .filter((x) => x.workspaceId === s.activeWorkspaceId)
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+
+// Installation must report a failed disk write. The normal best-effort saveSlot
+// intentionally hides errors and is unsuitable for a tested MCP installation.
+export async function persistMcpCard(card: AppSettings['mcpServers'][number]) {
+  const { settings } = useApp.getState();
+  if (settings.mcpServers.some(c => c.id === card.id || c.name.toLowerCase() === card.name.toLowerCase())) {
+    throw new Error('MCP 卡片名已被占用');
+  }
+  const next = { ...settings, mcpServers: [...settings.mcpServers, card] };
+  useApp.setState({ settings: next });
+  try {
+    await api.storeWrite('settings', JSON.stringify(next));
+  } catch (error) {
+    useApp.setState(state => ({
+      settings: { ...state.settings, mcpServers: state.settings.mcpServers.filter(c => c !== card) },
+    }));
+    throw error;
+  }
+}

@@ -23,6 +23,25 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
   return res.data;
 }
 
+/** 每次前台调用单独编号。同一轮的并行工具共享 signal，不共享进程。
+ * 不提前 resolve，脚本清理必须等后端退出；Agent 调度器独立响应停止。 */
+export async function callForeground<T>(
+  cmd: string, args: Record<string, unknown>, signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return call<T>(cmd, args);
+  signal.throwIfAborted();
+  const jobId = crypto.randomUUID();
+  const cancel = () => void call('foreground_cancel', { jobId }).catch(() => undefined);
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    const result = await call<T>(cmd, { ...args, jobId });
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
 // ───────────────────────────── 工作区 ─────────────────────────────
 
 export interface WorkspaceRecord {
@@ -136,8 +155,9 @@ export const api = {
       fixedStrings?: boolean;
       context?: number;
     },
+    signal?: AbortSignal,
   ) =>
-    call<{
+    callForeground<{
       engine: string; hits: { path: string; line: number; text: string }[]; count: number;
       context_lines: { path: string; line: number; text: string }[];
       truncated: boolean; exit_code: number; status: 'success' | 'no_match' | 'partial' | 'truncated';
@@ -153,14 +173,14 @@ export const api = {
         caseInsensitive: opts?.caseInsensitive,
         fixedStrings: opts?.fixedStrings,
         context: opts?.context,
-      },
+      }, signal,
     ),
 
   /** 用随包的 rtk 跑命令（输出已经过 token 压缩） */
-  rtkRun: (workspace: string, command: string, timeoutMs?: number) =>
-    call<{ stdout: string; stderr: string; exit_code: number; timed_out: boolean; duration_ms: number }>(
+  rtkRun: (workspace: string, command: string, timeoutMs?: number, signal?: AbortSignal) =>
+    callForeground<{ stdout: string; stderr: string; exit_code: number; timed_out: boolean; duration_ms: number }>(
       'rtk_run',
-      { workspace, command, timeoutMs },
+      { workspace, command, timeoutMs }, signal,
     ),
 
   /** 内置可执行文件清单（rg / rtk / qdrant 的绝对路径） */  fsSearch: (workspace: string, pattern: string, glob?: string, maxResults?: number) =>
@@ -173,8 +193,8 @@ export const api = {
 
   // ───────────────────────────── 进程 ─────────────────────────────
 
-  exec: (workspace: string, command: string, timeoutMs?: number) =>
-    call<{
+  exec: (workspace: string, command: string, timeoutMs?: number, signal?: AbortSignal) =>
+    callForeground<{
       stdout: string;
       stderr: string;
       exit_code: number;
@@ -182,7 +202,7 @@ export const api = {
       duration_ms: number;
       /** 主进程退了，但后台子进程（adb server 这类）还占着输出管道 → 已不再等 EOF */
       output_still_open?: boolean;
-    }>('shell_exec', { workspace, command, timeoutMs: timeoutMs ?? null }),
+    }>('shell_exec', { workspace, command, timeoutMs: timeoutMs ?? null }, signal),
   execBackground: (workspace: string, command: string) =>
     call<string>('shell_exec_background', { workspace, command }),
   jobOutput: (id: string, tailBytes?: number) =>

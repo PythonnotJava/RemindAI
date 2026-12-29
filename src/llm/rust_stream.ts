@@ -75,6 +75,7 @@ export async function openLineStream(
 ): Promise<AsyncIterable<string>> {
   if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
   await ensureListener();
+  signal?.throwIfAborted();
 
   const id = newId();
   const buffer: string[] = [];
@@ -104,11 +105,22 @@ export async function openLineStream(
   });
 
   const abort = () => {
+    queues.delete(id);
+    state.finished = true;
+    notify();
     void invoke('llm_stream_abort', { id }).catch(() => undefined);
   };
   signal?.addEventListener('abort', abort, { once: true });
 
-  const res = await invoke<Envelope<boolean>>('llm_stream', { id, url, headers, body });
+  const res = await invoke<Envelope<boolean>>('llm_stream', { id, url, headers, body }).catch(e => {
+    queues.delete(id);
+    signal?.removeEventListener('abort', abort);
+    throw e;
+  });
+  if (signal?.aborted) {
+    abort();
+    signal.throwIfAborted();
+  }
   if (!res?.ok) {
     queues.delete(id);
     signal?.removeEventListener('abort', abort);

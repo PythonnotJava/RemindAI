@@ -23,6 +23,8 @@ export default defineConfig({
   // src-tauri/resources 里是随包带的外部脚本（archify），
   // 它自带几百个 .mjs 测试，扫进来会让 pnpm test 跑上半小时。
   test: {
+    // 内置主题以 CSS 字符串注入，测试也要读取实际内容。
+    css: { include: [/twilight\.css/] },
     exclude: [
       '**/node_modules/**',
       '**/dist/**',

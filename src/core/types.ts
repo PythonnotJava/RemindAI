@@ -44,8 +44,10 @@ export interface Session {
   // ── 分支（分叉会话）──
   /** 父会话 id：有值 = 这是从该会话分叉出来的分支（分支不可删除，父会话删除时级联删除） */
   parentId?: string;
-  /** 分支序号（命名「分支 n」用，同一父会话下从 1 递增） */
+  /** 同一原对话下统一递增的分支序号 */
   branchIndex?: number;
+  /** 从其他分支继续时的真实快照来源。旧记录默认使用 parentId。 */
+  forkSourceId?: string;
   /** 创建分支时父会话自身的消息版本，按当时顺序排列。空数组也表示完整分支。 */
   forkRefs?: string[];
   /** 分叉时可复用的压缩结果。完整历史仍能通过 forkRefs 找回。 */
@@ -72,9 +74,13 @@ export interface ToolCall {
   result?: string;
   /** 执行是否成功（执行完才有） */
   ok?: boolean;
+  /** 用户停止时没有完整结果，不能当成普通执行失败。 */
+  cancelled?: boolean;
 }
 
 export interface Message {
+  /** Local command provenance, never inferred from model-generated text. */
+  installCommand?: 'mcp-cti' | 'plugin-cti';
   id: string;
   /** 原版本被分支引用后再次编辑时生成，UI 使用的消息 id 保持不变。 */
   forkVersion?: string;
@@ -233,7 +239,11 @@ export interface AppSettings {
    * 关：预算用尽就停在那儿，把「用尽前已经做了什么」说清楚，等你点「继续」。
    */
   unattendedMode?: boolean;
+  networkRecovery?: boolean;
   themeMode: 'system' | 'light' | 'dark' | 'twilight';
+  /** Last base theme before applying a bundled theme plugin. */
+  baseTheme?: 'system' | 'light' | 'dark';
+  disabledBuiltinPlugins?: string[];
   locale: 'zh' | 'en';
   /** 上下文压缩保真档位：精简 / 均衡 / 保真 */
   compactionFidelity: 'compact' | 'balanced' | 'faithful';
@@ -482,7 +492,7 @@ export type AgentEvent =
   | { type: 'token'; text: string }
   | { type: 'reasoning'; text: string }
   | { type: 'tool_start'; callId: string; name: string; args: Record<string, unknown> }
-  | { type: 'tool_result'; callId: string; name: string; result: string; ok: boolean; durationMs: number }
+  | { type: 'tool_result'; callId: string; name: string; result: string; ok: boolean; durationMs: number; cancelled?: boolean }
   | {
       /** 每轮结束时的预算用量，供 UI 画进度条 */
       type: 'budget';
@@ -610,9 +620,8 @@ export interface ToolProbe {
 /**
  * 插件系统的核心接口。
  *
- * V2 暂不实现真正的第三方插件加载，但所有内置工具都实现这个接口，
- * 并统一注册到 ToolRegistry。未来接插件时只要把「从磁盘加载实现」
- * 接到同一个 registry 上即可，不需要改调用方。
+ * 内置工具与第三方工具都通过 ToolRegistry 注册。第三方脚本由宿主启动，
+ * 通过标准输入接收参数，工作目录和取消信号由宿主管理。
  */
 export interface PluginContext {
   workspacePath: string;

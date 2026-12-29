@@ -22,6 +22,8 @@ import { MemoryPage } from '@/ui/pages/MemoryPage';
 import { KnowledgePage } from '@/ui/pages/KnowledgePage';
 import { McpPage } from '@/ui/pages/McpPage';
 import { SkillsPage } from '@/ui/pages/SkillsPage';
+import { PluginsPage } from '@/ui/pages/PluginsPage';
+import { enabledThemes, resolveTheme } from '@/plugins/themes';
 import { ServerPage } from '@/ui/pages/ServerPage';
 import { LogsPage } from '@/ui/pages/LogsPage';
 import { FloatingPet } from '@/ui/components/FloatingPet';
@@ -33,6 +35,7 @@ import {
   Brain,
   BookOpen,
   Plug,
+  Puzzle,
   Sparkles,
   Radio,
   ScrollText,
@@ -49,6 +52,7 @@ type Tab =
   | 'knowledge'
   | 'mcp'
   | 'skills'
+  | 'plugins'
   | 'server'
   | 'logs'
   | 'pet'
@@ -61,6 +65,7 @@ const TAB_DEFS: Array<{ id: Tab; labelKey: string; icon: typeof MessageSquare }>
   { id: 'knowledge', labelKey: 'nav.knowledge', icon: BookOpen },
   { id: 'mcp', labelKey: 'nav.mcp', icon: Plug },
   { id: 'skills', labelKey: 'nav.skills', icon: Sparkles },
+  { id: 'plugins', labelKey: 'nav.plugins', icon: Puzzle },
   { id: 'server', labelKey: 'nav.server', icon: Radio },
   { id: 'logs', labelKey: 'nav.logs', icon: ScrollText },
   { id: 'pet', labelKey: 'nav.pet', icon: Cat },
@@ -94,6 +99,7 @@ const PAGES: Array<{ id: Tab; render: () => JSX.Element }> = [
   { id: 'knowledge', render: () => <KnowledgePage /> },
   { id: 'mcp', render: () => <McpPage /> },
   { id: 'skills', render: () => <SkillsPage /> },
+  { id: 'plugins', render: () => <PluginsPage /> },
   { id: 'server', render: () => <ServerPage /> },
   { id: 'logs', render: () => <LogsPage /> },
   { id: 'pet', render: () => <PetPage /> },
@@ -220,7 +226,8 @@ function useTrayBridge(setTab: (t: string) => void): void {
 export function App() {
   const ready = useApp((s) => s.ready);
   const bootstrap = useApp((s) => s.bootstrap);
-  const themeMode = useApp((s) => s.settings.themeMode);
+  const themeMode = useApp((s) => resolveTheme(s.settings));
+  const disabledPlugins = useApp((s) => s.settings.disabledBuiltinPlugins);
   const accentColor = useApp((s) => s.settings.accentColor);
   const petVisible = useApp((s) => s.settings.pet.visible);
 
@@ -253,6 +260,23 @@ export function App() {
   const closeAskDontRemind = useApp((s) => s.settings.closeAskDontRemind);
   const updateSettings = useApp((s) => s.updateSettings);
   const toast = useApp((s) => s.toast);
+
+  // The supervisor needs a mounted UI and completed bootstrap, not merely a live process.
+  useEffect(() => {
+    if (!ready) return;
+    const timer = window.setTimeout(() => {
+      void call<string>('version_ready', { stable: false }).then(note => {
+        if (note) toast('error', note);
+      }).catch(() => undefined);
+    }, 1500);
+    const second = window.setTimeout(() => {
+      void call<string>('version_ready', { stable: true }).catch(() => undefined);
+    }, 12_000);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearTimeout(second);
+    };
+  }, [ready, toast]);
 
   const lastTab = useApp((s) => s.lastTab);
   const [tab, setTab] = useState<Tab>('chat');
@@ -423,6 +447,9 @@ export function App() {
 
   return (
     <div className="app-shell">
+      {enabledThemes(disabledPlugins).map(theme => (
+        <style key={theme.id} data-plugin={theme.id}>{theme.css}</style>
+      ))}
       {/* 界面缩放（字号）只作用在这里；桌宠和模态留在外面，
           否则 fixed 定位会跟着缩放，坐标和窗口对不上 */}
       <div className="ui-scale">
@@ -435,43 +462,45 @@ export function App() {
         >
           <img src="/logo.png" alt="RemindAI" />
         </div>
-        {tabs.map((item) => {
-          const Icon = item.icon;
-          const label = t(item.labelKey);
-          return (
-            <button
-              key={item.id}
-              className={`nav-item ${tab === item.id ? 'active' : ''}${reordering ? ' reordering' : ''}`}
-              onClick={() => {
-                if (reordering) return;
-                setTab(item.id);
-                useApp.setState({ lastTab: item.id });
-                void import('@tauri-apps/api/core').then((m) =>
-                  m.invoke('store_write', {
-                    key: 'ui_state',
-                    value: JSON.stringify({
-                      sessionId: useApp.getState().activeSessionId,
-                      workspaceId: useApp.getState().activeWorkspaceId,
-                      tab: item.id,
+        <div className="nav-tabs">
+          {tabs.map((item) => {
+            const Icon = item.icon;
+            const label = t(item.labelKey);
+            return (
+              <button
+                key={item.id}
+                className={`nav-item ${tab === item.id ? 'active' : ''}${reordering ? ' reordering' : ''}`}
+                onClick={() => {
+                  if (reordering) return;
+                  setTab(item.id);
+                  useApp.setState({ lastTab: item.id });
+                  void import('@tauri-apps/api/core').then((m) =>
+                    m.invoke('store_write', {
+                      key: 'ui_state',
+                      value: JSON.stringify({
+                        sessionId: useApp.getState().activeSessionId,
+                        workspaceId: useApp.getState().activeWorkspaceId,
+                        tab: item.id,
+                      }),
                     }),
-                  }),
-                ).catch(() => undefined);
-              }}
-              title={reordering ? t('nav.dragHint') : label}
-              draggable={reordering}
-              onDragStart={() => {
-                dragId.current = item.id;
-              }}
-              onDragOver={(e) => {
-                if (reordering) e.preventDefault();
-              }}
-              onDrop={() => onDrop(item.id)}
-            >
-              <Icon size={17} />
-              <span>{label}</span>
-            </button>
-          );
-        })}
+                  ).catch(() => undefined);
+                }}
+                title={reordering ? t('nav.dragHint') : label}
+                draggable={reordering}
+                onDragStart={() => {
+                  dragId.current = item.id;
+                }}
+                onDragOver={(e) => {
+                  if (reordering) e.preventDefault();
+                }}
+                onDrop={() => onDrop(item.id)}
+              >
+                <Icon size={17} />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
 
         {/* 通知收集栈：所有页面的通知都汇到这里 */}
         <NoticeCenter />

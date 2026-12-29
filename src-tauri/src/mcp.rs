@@ -11,6 +11,7 @@
 //! 请求方在 recv_timeout 上等，超时就报错。没有这个机制，stdio 的
 //! 多路复用就无法实现（并发请求的响应会串）。
 
+use crate::foreground::Job;
 use crate::mcp_remote::RemoteConn;
 use crate::proc::Quiet;
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,16 @@ struct StdioConn {
     server_info: serde_json::Value,
 }
 
+// A failed initialize/tools/list never reaches the pool. Reap that child too.
+impl Drop for StdioConn {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 impl StdioConn {
     /// 发一个 JSON-RPC 请求并等待响应。
     fn request(
@@ -97,6 +108,17 @@ impl StdioConn {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
+        self.request_for(&Job::default(), method, params, timeout)
+    }
+
+    fn request_for(
+        &mut self,
+        job: &Job,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        job.check()?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx): (Sender<serde_json::Value>, Receiver<serde_json::Value>) = mpsc::channel();
 
@@ -120,7 +142,7 @@ impl StdioConn {
             return Err(format!("写入 MCP 进程失败：{e}"));
         }
 
-        match rx.recv_timeout(timeout) {
+        match job.recv(&rx, timeout) {
             Ok(v) => {
                 if let Some(err) = v.get("error") {
                     let msg = err
@@ -133,6 +155,13 @@ impl StdioConn {
             }
             Err(RecvTimeoutError::Timeout) => {
                 self.pending.lock().unwrap().remove(&id);
+                if job.cancelled() {
+                    // 只通知此 JSON-RPC 请求，保留共享的 stdio 服务。
+                    let _ = self.notify("notifications/cancelled", serde_json::json!({
+                        "requestId": id, "reason": "User cancelled"
+                    }));
+                    return Err("已取消 MCP 请求".into());
+                }
                 Err(format!("MCP 请求 {method} 超时"))
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -212,7 +241,7 @@ impl McpManager {
         cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
 
         if !cfg.cwd.trim().is_empty() {
             cmd.current_dir(&cfg.cwd);
@@ -248,7 +277,7 @@ impl McpManager {
             serde_json::json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": { "name": "RemindAI", "version": "2.0.1" }
+                "clientInfo": { "name": "RemindAI", "version": env!("CARGO_PKG_VERSION") }
             }),
             REQUEST_TIMEOUT,
         )?;
@@ -322,6 +351,16 @@ impl McpManager {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<String, String> {
+        self.call_tool_for(&Job::default(), server_id, tool_name, arguments)
+    }
+
+    pub fn call_tool_for(
+        &self,
+        job: &Job,
+        server_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<String, String> {
         // 先看是不是远程连接
         {
             let remote = self.remote.lock().unwrap();
@@ -333,7 +372,7 @@ impl McpManager {
                     .get(server_id)
                     .cloned()
                     .ok_or("远程 MCP 缺少地址")?;
-                let result = conn.call(&url, tool_name, arguments)?;
+                let result = conn.call_for(job, &url, tool_name, arguments)?;
                 return content_to_text(&result);
             }
         }
@@ -341,7 +380,8 @@ impl McpManager {
         let mut map = self.conns.lock().unwrap();
         let conn = map.get_mut(server_id).ok_or("MCP 未连接")?;
 
-        let result = conn.request(
+        let result = conn.request_for(
+            job,
             "tools/call",
             serde_json::json!({ "name": tool_name, "arguments": arguments }),
             REQUEST_TIMEOUT,

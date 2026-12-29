@@ -5,6 +5,7 @@
 // - 所有 Agent 逻辑（循环、LLM、工具编排、记忆/知识库的语义决策）都在前端 TS 里
 //   这样插件系统将来可以在前端做热插拔，不需要重编译 Rust
 
+mod outbound;
 mod llm_stream;
 mod agent_bridge;
 mod gateway;
@@ -17,6 +18,9 @@ mod commands_log;
 mod commands_office;
 mod commands_online;
 mod commands_system;
+mod updates;
+mod extensions;
+mod version_switch;
 mod export;
 
 mod db;
@@ -29,6 +33,7 @@ mod office;
 mod online;
 mod tray;
 mod proc;
+mod foreground;
 mod adb;
 mod bins;
 mod builtin_skills;
@@ -246,7 +251,7 @@ fn fs_list(workspace: String, path: String) -> ApiResult<Vec<fs_ops::Entry>> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn fs_search(
     workspace: String,
     pattern: String,
@@ -273,13 +278,17 @@ fn fs_search(
 /// 真正的等待丢进阻塞线程池，主线程继续处理消息。
 #[tauri::command]
 async fn shell_exec(
+    job_id: Option<String>,
     workspace: String,
     command: String,
     timeout_ms: Option<u64>,
 ) -> ApiResult<proc::ExecOut> {
     let ws = PathBuf::from(workspace);
     let timeout = timeout_ms.unwrap_or(120_000);
-    match tauri::async_runtime::spawn_blocking(move || proc::exec(&ws, &command, timeout)).await {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let job = foreground::Job::register(job_id)?;
+        proc::exec(&job, &ws, &command, timeout)
+    }).await {
         Ok(Ok(v)) => ok(v),
         Ok(Err(e)) => err(e),
         Err(e) => err(format!("执行线程异常：{e}")),
@@ -336,7 +345,7 @@ fn app_pid() -> ApiResult<u32> {
 // ───────────────────────────── ADB（手机自测） ─────────────────────────────
 
 /// `adb devices -l`
-#[tauri::command]
+#[tauri::command(async)]
 fn adb_devices() -> ApiResult<Vec<adb::AdbDevice>> {
     match adb::devices() {
         Ok(v) => ok(v),
@@ -346,19 +355,24 @@ fn adb_devices() -> ApiResult<Vec<adb::AdbDevice>> {
 
 /// 跑一条 adb 命令：`adb [-s serial] <argv…>`（不过 shell，参数原样传）
 #[tauri::command]
-fn adb_run(
+async fn adb_run(
+    job_id: Option<String>,
     serial: Option<String>,
     argv: Vec<String>,
     timeout_ms: Option<u64>,
 ) -> ApiResult<proc::ExecOut> {
-    match adb::run(serial.as_deref(), &argv, timeout_ms.unwrap_or(60_000)) {
-        Ok(v) => ok(v),
-        Err(e) => err(e),
+    match tauri::async_runtime::spawn_blocking(move || {
+        let job = foreground::Job::register(job_id)?;
+        adb::run_for(&job, serial.as_deref(), &argv, timeout_ms.unwrap_or(60_000))
+    }).await {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => err(e),
+        Err(e) => err(e.to_string()),
     }
 }
 
 /// 抓手机屏：`adb exec-out screencap -p` → PNG 落盘
-#[tauri::command]
+#[tauri::command(async)]
 fn adb_screenshot(serial: Option<String>, out_path: String) -> ApiResult<adb::AdbShot> {
     match adb::screenshot(serial.as_deref(), std::path::Path::new(&out_path)) {
         Ok(v) => ok(v),
@@ -373,7 +387,7 @@ fn android_env() -> ApiResult<adb::AndroidEnv> {
 }
 
 /// 在某个目录下找 `*.apk`（按修改时间新到旧）—— adb_install 的「不用给路径」靠它
-#[tauri::command]
+#[tauri::command(async)]
 fn adb_find_apks(root: String, max_depth: Option<u32>) -> ApiResult<Vec<adb::ApkInfo>> {
     ok(adb::find_apks(
         std::path::Path::new(&root),
@@ -391,7 +405,7 @@ fn apk_badging(path: String) -> ApiResult<Option<adb::ApkBadging>> {
 }
 
 /// 手机当前界面状态：前台 App/Activity、焦点窗口、分辨率密度、亮屏/锁屏
-#[tauri::command]
+#[tauri::command(async)]
 fn adb_ui_state(serial: Option<String>) -> ApiResult<adb::AdbUiState> {
     match adb::ui_state(serial.as_deref()) {
         Ok(v) => ok(v),
@@ -400,7 +414,7 @@ fn adb_ui_state(serial: Option<String>) -> ApiResult<adb::AdbUiState> {
 }
 
 /// 列当前界面的控件（uiautomator dump）：文字 / content-desc / resource-id + bounds + center
-#[tauri::command]
+#[tauri::command(async)]
 fn adb_ui_dump(serial: Option<String>) -> ApiResult<Vec<adb::UiNode>> {
     match adb::ui_dump(serial.as_deref()) {
         Ok(v) => ok(v),
@@ -550,7 +564,7 @@ async fn http_request(
     }
 
     let m = method.to_uppercase();
-    let agent = ureq::AgentBuilder::new()
+    let agent = outbound::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs.unwrap_or(30)))
         .build();
 
@@ -564,7 +578,7 @@ async fn http_request(
 
     if let Some(map) = headers.as_object() {
         for (k, v) in map {
-            if let Some(val) = v.as_str() {
+            if let Some(val) = v.as_str().filter(|val| outbound::custom_header(k, val)) {
                 req = req.set(k, val);
             }
         }
@@ -922,16 +936,23 @@ async fn embed_texts(
     let payload = serde_json::json!({ "model": model, "input": texts }).to_string();
 
     let mut last_err = String::new();
-    // 三次尝试：网络抖动/中间设备掐连接都能靠重试救回来
+    let mut attempts = 0;
     for attempt in 1..=3u32 {
+        attempts = attempt;
         match curl_post_json(&url, &api_key, &payload) {
             Ok(text) => match parse_embeddings(&text, texts.len()) {
                 Ok(v) => return ok(v),
-                Err(e) => last_err = e,
+                Err(e) => {
+                    last_err = e;
+                    break;
+                }
             },
             Err(e) => last_err = e,
         }
 
+        if !retryable_embedding_error(&last_err) {
+            break;
+        }
         if attempt < 3 {
             let _ = app.state::<crate::AppDb>().insert_log(
                 "warn",
@@ -945,7 +966,25 @@ async fn embed_texts(
     let _ = app
         .state::<crate::AppDb>()
         .insert_log("error", "embed", &format!("向量化失败：{last_err}"));
-    err(format!("向量化失败（已重试 3 次）：{last_err}"))
+    err(format!("向量化失败（共尝试 {attempts} 次）：{last_err}"))
+}
+
+fn retryable_embedding_error(message: &str) -> bool {
+    // curl 网络故障：解析、连接、传输截断、超时、握手中断及收发失败。
+    // 排除证书验证失败、鉴权错误及格式不兼容。
+    matches!(message, "HTTP 408" | "HTTP 429" | "HTTP 502" | "HTTP 503" | "HTTP 504")
+        || matches!(message.split(':').next(), Some("curl 5" | "curl 6" | "curl 7" | "curl 18"
+            | "curl 28" | "curl 35" | "curl 52" | "curl 55" | "curl 56" | "curl 92"))
+}
+
+#[test]
+fn embedding_retry_only_on_transient_errors() {
+    for message in ["HTTP 403", "HTTP 400", "HTTP 401", "curl 60: certificate", "启动 curl 失败"] {
+        assert!(!retryable_embedding_error(message));
+    }
+    for message in ["HTTP 429", "HTTP 503", "curl 28: timeout", "curl 56: recv failure"] {
+        assert!(retryable_embedding_error(message));
+    }
 }
 
 /// 用系统 curl 发 POST JSON。
@@ -956,14 +995,13 @@ async fn embed_texts(
 /// curl.exe 是 Windows 自带的，走 SChannel，省得再和 TLS 后端较劲。
 fn curl_post_json(url: &str, api_key: &str, payload: &str) -> Result<String, String> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-
-    let mut cmd = Command::new("curl");
+    let mut cmd = outbound::curl();
     cmd.args([
         "-sS",
+        "--write-out",
+        "\n%{http_code}",
         "--max-time",
         "90",
         "-X",
@@ -980,9 +1018,6 @@ fn curl_post_json(url: &str, api_key: &str, payload: &str) -> Result<String, Str
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-
     let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败：{e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -993,12 +1028,16 @@ fn curl_post_json(url: &str, api_key: &str, payload: &str) -> Result<String, Str
         .wait_with_output()
         .map_err(|e| format!("等待 curl 失败：{e}"))?;
 
-    let body = String::from_utf8_lossy(&out.stdout).to_string();
-    if !out.status.success() && body.trim().is_empty() {
+    if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("嵌入请求失败：{}", err.chars().take(200).collect::<String>()));
+        return Err(format!("curl {}: {}", out.status.code().unwrap_or(-1), err.chars().take(200).collect::<String>()));
     }
-    Ok(body)
+    let output = String::from_utf8_lossy(&out.stdout);
+    let (body, status) = output.rsplit_once('\n').ok_or("未收到向量接口 HTTP 状态码")?;
+    if !status.starts_with('2') {
+        return Err(format!("HTTP {status}"));
+    }
+    Ok(body.to_string())
 }
 
 /// 解析 embeddings 响应，按 index 归位
@@ -1244,7 +1283,7 @@ async fn tts_volcano(
         }
     });
 
-    let resp = ureq::post("https://openspeech.bytedance.com/api/v3/tts/unidirectional")
+    let resp = crate::outbound::agent().post("https://openspeech.bytedance.com/api/v3/tts/unidirectional")
         .timeout(std::time::Duration::from_secs(60))
         .set("Content-Type", "application/json")
         .set("X-Api-Key", api_key.trim())
@@ -1957,6 +1996,8 @@ fn is_data_entry(name: &str) -> bool {
             | "backup"
             | "model-icons"
             | "skills"
+            | "extensions"
+            | "plugins"
             | "logs"
             | "online-visitors"
             | ".RemindAI"
@@ -2043,6 +2084,7 @@ fn run_migration(
         let _ = copy_tree(&legacy_qdrant, &new_qdrant, q_total, &mut q_done, app, &shown);
     }
 
+    extensions::prepare_plugins(&target)?;
     // ④ 切根：内存里的 root 和 SQLite 连接都指向新位置
     {
         let mut g = state.root.lock().map_err(|_| "root 锁中毒".to_string())?;
@@ -2190,6 +2232,8 @@ async fn mcp_connect(
     state: tauri::State<'_, AppState>,
     config: McpServerConfig,
 ) -> Result<ApiResult<McpConnectResult>, ()> {
+    let mut config = config;
+    extensions::resolve_managed_cwd(&root_of(&state), &mut config);
     let mcp = state.mcp.clone();
     let res = tauri::async_runtime::spawn_blocking(move || match config.transport.as_str() {
         "stdio" => mcp.connect_stdio(&config),
@@ -2211,6 +2255,7 @@ async fn mcp_connect(
 /// 同步命令会把主线程连同界面一起卡住。
 #[tauri::command]
 async fn mcp_call_tool(
+    job_id: Option<String>,
     state: tauri::State<'_, AppState>,
     server_id: String,
     tool_name: String,
@@ -2218,7 +2263,8 @@ async fn mcp_call_tool(
 ) -> Result<ApiResult<String>, ()> {
     let mcp = state.mcp.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        mcp.call_tool(&server_id, &tool_name, arguments)
+        let job = foreground::Job::register(job_id)?;
+        mcp.call_tool_for(&job, &server_id, &tool_name, arguments)
     })
     .await
     .map_err(|_| ())?;
@@ -2544,10 +2590,9 @@ async fn test_model_connection(
         }),
     };
 
-    let req = ureq::post(&url)
+    let req = crate::outbound::agent().post(&url)
         .timeout(std::time::Duration::from_secs(40))
-        .set("Content-Type", "application/json")
-        .set("User-Agent", "RemindAI/2.0");
+        .set("Content-Type", "application/json");
 
     let req = match protocol.as_str() {
         "anthropic" => req
@@ -2678,10 +2723,9 @@ async fn http_post_json(
         return err("只支持 http/https".to_string());
     }
 
-    let req = ureq::post(&url)
+    let req = crate::outbound::agent().post(&url)
         .timeout(std::time::Duration::from_secs(timeout_secs.unwrap_or(300)))
-        .set("Content-Type", "application/json")
-        .set("User-Agent", "RemindAI/2.0");
+        .set("Content-Type", "application/json");
 
     let req = match protocol.as_str() {
         "gemini" => req.set("x-goog-api-key", api_key.trim()),
@@ -2727,9 +2771,8 @@ fn model_exists_in_list(root: &str, api_key: &str, protocol: &str, model: &str) 
         }
     };
 
-    let req = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(20))
-        .set("User-Agent", "RemindAI/2.0");
+    let req = crate::outbound::agent().get(&url)
+        .timeout(std::time::Duration::from_secs(20));
     let req = match protocol {
         "anthropic" => req
             .set("x-api-key", api_key.trim())
@@ -2804,9 +2847,8 @@ pub(crate) fn fetch_models_body(
         }
     };
 
-    let req = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(30))
-        .set("User-Agent", "RemindAI/2.0");
+    let req = crate::outbound::agent().get(&url)
+        .timeout(std::time::Duration::from_secs(30));
 
     let req = match protocol {
         "anthropic" => req
@@ -2912,9 +2954,8 @@ async fn download_image_to(url: String) -> ApiResult<String> {
         return err("只支持 http/https 图片地址".to_string());
     }
 
-    let resp = match ureq::get(&url)
+    let resp = match crate::outbound::agent().get(&url)
         .timeout(std::time::Duration::from_secs(25))
-        .set("User-Agent", "RemindAI/2.0")
         .call()
     {
         Ok(r) => r,
@@ -3122,6 +3163,13 @@ fn api_server_status(state: tauri::State<'_, AppState>) -> ApiResult<ServerStatu
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if version_switch::worker_mode() { return; }
+    let mut context = tauri::generate_context!();
+    // The browser owns User-Agent on fetch (including multipart image edits)
+    // and resource requests. Set it before creating the first WebView.
+    for window in &mut context.config_mut().app.windows {
+        window.user_agent = Some(outbound::USER_AGENT.to_owned());
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
                 // 第二个实例被拦下来了：把已有窗口拉到前台，
@@ -3172,6 +3220,9 @@ pub fn run() {
 
             let root = custom.unwrap_or_else(|| default_root.clone());
             let _ = std::fs::create_dir_all(&root);
+            if let Err(e) = extensions::prepare_plugins(&root) {
+                eprintln!("初始化插件目录失败 {e}");
+            }
 
             // 老版本把 Qdrant 存在 app_data_dir/qdrant；现在存储跟着数据根走。
             // 自定义过数据目录的老用户升级上来时，把向量库搬一次，别让它变成孤儿。
@@ -3377,6 +3428,7 @@ pub fn run() {
             fs_list,
             fs_search,
             shell_exec,
+            foreground::foreground_cancel,
             shell_exec_background,
             shell_job_output,
             shell_job_kill,
@@ -3499,7 +3551,18 @@ pub fn run() {
             commands_system::import_font,
             commands_system::list_fonts,
             commands_system::delete_font,
-            commands_system::check_update,
+            updates::check_update,
+            version_switch::version_prepare,
+            version_switch::version_apply,
+            version_switch::version_ready,
+            extensions::plugin_list,
+            extensions::plugin_set_enabled,
+            extensions::plugin_delete,
+            extensions::plugin_folder,
+            extensions::plugin_test_install,
+            extensions::plugin_run,
+            extensions::plugin_cancel,
+            extensions::mcp_test_card,
             // Office 与文档抽取
             commands_office::office_word_read,
             commands_office::office_word_write,
@@ -3536,7 +3599,7 @@ pub fn run() {
                 let _ = window.emit("app://close-requested", ());
             }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("启动 Tauri 应用失败");
 }
 

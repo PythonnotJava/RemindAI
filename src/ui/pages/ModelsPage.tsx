@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { call } from '@/ui/api';
 import { useApp } from '@/state/store';
 import { MODEL_CARD_DEFAULTS, type LlmProtocol, type ModelCard } from '@/core/types';
@@ -134,6 +134,31 @@ function ModelEditor({
   onClose: () => void;
 }) {
   const t = useT();
+  const titleId = useId();
+  const nameInput = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    const opener = document.activeElement;
+    nameInput.current?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
+    };
+  }, []);
+
+  // 沿用应用的弹层，确保主窗口的退出确认仍可覆盖编辑器。
+  // 保存、拉取模型等按钮会动态启用，按 Tab 时再找当前的首尾控件。
+  const keepFocus = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Tab' || e.defaultPrevented) return;
+    const fields = e.currentTarget.querySelectorAll<HTMLElement>(
+      'button:enabled, input:enabled, select:enabled, textarea:enabled',
+    );
+    const first = fields[0];
+    const last = fields[fields.length - 1];
+    if (first && last && (e.target === e.currentTarget || e.target === (e.shiftKey ? first : last))) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+  };
+
   const [draft, setDraft] = useState<ModelCard>(card);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string>('');
@@ -311,9 +336,23 @@ function ModelEditor({
   };
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal" style={{ width: 600 }} onClick={(e) => e.stopPropagation()}>
-        <h3>{t('models.cardTitle')}</h3>
+    <div
+      className="modal-mask"
+      onMouseDown={(e) => {
+        // 点遮罩不关闭、不夺走输入焦点，拖选文字到卡片外松手也保留草稿。
+        if (e.target === e.currentTarget) e.preventDefault();
+      }}
+    >
+      <div
+        className="modal"
+        role="dialog"
+        tabIndex={-1}
+        aria-modal="true"
+        aria-labelledby={titleId}
+        onKeyDown={keepFocus}
+        style={{ width: 600 }}
+      >
+        <h3 id={titleId}>{t('models.cardTitle')}</h3>
         <div className="modal-desc">{t('models.cardDesc')}</div>
 
         <div style={{ display: 'grid', gap: 10 }}>
@@ -379,6 +418,7 @@ function ModelEditor({
             <label style={{ flex: 1 }}>
               <div className="field-label-sm">{t('models.name')}</div>
               <input
+                ref={nameInput}
                 value={draft.name}
                 onChange={(e) => set('name', e.target.value)}
                 placeholder={t('models.namePlaceholder')}

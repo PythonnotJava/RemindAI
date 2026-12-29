@@ -39,6 +39,7 @@ describe('导航排序', () => {
 
   it('输出始终覆盖全部页面', () => {
     const out = ids(orderTabs(['logs', 'pet']));
-    expect(out.length).toBe(10);
+    expect(out).toContain('plugins');
+    expect(out.length).toBe(11);
   });
 });

@@ -13,7 +13,7 @@ import { X, Volume2, Send, History } from 'lucide-react';
 import { speakWithEngine, stopTts } from '@/core/tts';
 import { shouldSpeak } from '@/core/system';
 import { petSystemPrompt } from '@/core/pet_prompt';
-import { streamWithRecovery } from '@/llm/client';
+import { bufferedResponse } from '@/llm/buffered';
 import { useApp } from '@/state/store';
 import { useT } from '@/ui/i18n';
 import type { ModelCard } from '@/core/types';
@@ -162,7 +162,7 @@ export function PetChatModal({ onClose }: { onClose: () => void }) {
         content: l.text,
       }));
 
-      for await (const ev of streamWithRecovery({
+      for await (const ev of bufferedResponse({
         protocol: card.protocol,
         baseUrl: card.baseUrl,
         apiKey: card.apiKey,
@@ -171,7 +171,7 @@ export function PetChatModal({ onClose }: { onClose: () => void }) {
         tools: [],
         maxOutputTokens: Math.min(card.maxOutputTokens || 512, 800),
         signal: ac.signal,
-      })) {
+      }, '宠物对话', useApp.getState().settings.networkRecovery !== false)) {
         if (ev.type === 'text') reply += ev.text;
         if (ev.type === 'done' && ev.text) reply = ev.text;
       }

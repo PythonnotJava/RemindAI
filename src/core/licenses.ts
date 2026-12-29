@@ -34,6 +34,7 @@ export const LICENSES: LicenseEntry[] = [
   { name: "remark-gfm", kind: 'npm', version: "^4.0.0" },
   { name: "rusqlite", kind: 'cargo', version: "version" },
   { name: "rust_xlsxwriter", kind: 'cargo', version: "0.105" },
+  { name: "semver", kind: 'cargo', version: "1" },
   { name: "serde", kind: 'cargo', version: "version" },
   { name: "serde_json", kind: 'cargo', version: "1" },
   { name: "shiki", kind: 'npm', version: "^1.24.2" },

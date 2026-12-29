@@ -12,6 +12,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { call } from '@/ui/api';
 import { useApp } from '@/state/store';
+import { backgroundRecovery } from '@/agent/network_recovery';
 import { runAgent } from '@/agent/loop';
 import {
   compactMessages,
@@ -187,6 +188,7 @@ export async function handleRequest(
   try {
     for await (const ev of runAgent(
       {
+        networkRecovery: backgroundRecovery('online:' + req.request_id, () => useApp.getState().settings.networkRecovery !== false),
         protocol: card.protocol,
         baseUrl: card.baseUrl,
         apiKey: card.apiKey,
@@ -213,9 +215,11 @@ export async function handleRequest(
                   modelId: card.modelId,
                   contextWindow: card.contextWindow,
                   maxOutputTokens: card.maxOutputTokens,
+                  networkRecovery: useApp.getState().settings.networkRecovery,
                 },
                 head,
                 fid,
+                controller.signal,
               ),
           });
         },

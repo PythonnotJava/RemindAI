@@ -8,7 +8,9 @@ import { dbg } from '@/core/debug';
 import { log, logError, logInfo } from '@/core/log';
 import { open } from '@tauri-apps/plugin-dialog';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { useApp } from '@/state/store';
+import { persistMcpCard, useApp } from '@/state/store';
+import { loadPlugins, mcpInstaller } from '@/agent/extensions';
+import { runLocalAction, versionSwitching } from '@/ui/localActions';
 import { WorkspacePanel } from '@/ui/components/WorkspacePanel';
 import {
   MessageList,
@@ -206,7 +208,10 @@ export function ChatPage() {
   const tasks = useRef(new Map<string, ChatTask>());
   const activeRun = useApp(s => activeSessionId ? s.runs[activeSessionId] : undefined);
   const pendingApproval = activeRun?.approval;
-  const phaseLabel = pendingApproval ? t('ws.waitingApproval')
+  const untilRetry = Math.max(0, Math.ceil(((activeRun?.reconnectAt ?? 0) - Date.now()) / 1000));
+  const phaseLabel = activeRun?.reconnectAttempt
+    ? (untilRetry ? t('chat.reconnecting', { n: activeRun.reconnectAttempt, s: untilRetry }) : t('chat.reconnectingNow'))
+    : pendingApproval ? t('ws.waitingApproval')
     : activeRun?.phase === 'preparing' ? t('chat.preparing')
     : activeRun?.phase === 'waiting' ? t('chat.waitingModel')
     : activeRun?.phase === 'writing' ? t('chat.writing')
@@ -322,7 +327,8 @@ export function ChatPage() {
     if (allowed && remember) {
       const grants = state.settings.toolGrantsBySession ?? {};
       void updateSettings({ toolGrantsBySession: {
-        ...grants, [sid]: [...new Set([...(grants[sid] ?? []), request.name])],
+        ...grants, [sid]: [...new Set([...(grants[sid] ?? []),
+          tasks.current.get(sid)?.registry.grantKey(request.name) ?? request.name])],
       } });
     }
   };
@@ -411,7 +417,7 @@ export function ChatPage() {
             toast('error', t('chat.branchEmpty'));
             return;
           }
-          const summary = await summarizeTextWithModel(activeCard, transcript, fidelity);
+          const summary = await summarizeTextWithModel({ ...activeCard, networkRecovery: state.settings.networkRecovery }, transcript, fidelity);
           id = await createBranch(parent.id, `[分支继承的上下文摘要 · 来自「${parent.title}」]\n${summary}`);
         } else {
           const cached = await openSummary(parent.id, [...prefix.messages, ...state.messages], fidelity);
@@ -806,6 +812,10 @@ export function ChatPage() {
   /** 选中一条斜杠命令：清空 / 展开类 / 模板类 三种处理 */
   const pickCommand = useCallback(
     (cmd: SlashCommand) => {
+      if (cmd.localAction) {
+        setInput(cmd.label + ' ');
+        return;
+      }
       if (cmd.icon === 'clear') {
         clearSession();
         setInput('');
@@ -834,6 +844,7 @@ export function ChatPage() {
       resume?: { sid: string; runId: string };
     },
   ): Promise<void> {
+    if (versionSwitching()) return;
     const continuing = Boolean(opts?.continueFrom);
     let text = (overrideText ?? input).trim();
     if (!continuing && !text) return;
@@ -849,11 +860,21 @@ export function ChatPage() {
       ? undefined
       : buildCommands(skills, Boolean(workspace), archifyDir).find(
           (c) =>
-            c.expand &&
+            (c.expand || c.localAction) &&
             (text === c.label ||
               text.startsWith(`${c.label} `) ||
               text.startsWith(`${c.label}\n`)),
         );
+    if (cmd?.localAction) {
+      // Never present model output, queued inserts or continuation text as local commands.
+      if (overrideText !== undefined || opts?.auto || opts?.resume) return;
+      try {
+        if (await runLocalAction(cmd.localAction, text.slice(cmd.label.length).trim())) setInput('');
+      } catch (error) {
+        toast('error', error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
     if (cmd?.expand) {
       // 置灰的命令（比如 archify 资源缺失）别硬展开 —— 说清为什么不能用
       if (cmd.disabled) {
@@ -901,6 +922,9 @@ export function ChatPage() {
     if (!continuing && !opts?.auto) budgetAutoContinueRef.current[sid] = 0;
 
     // 「继续」模式不产生用户消息：历史原样保留，别再凭空多出一句话
+    const installCommand = continuing
+      ? [...history].reverse().find(m => m.role === 'user')?.installCommand
+      : cmd?.name === 'mcp-cti' || cmd?.name === 'plugin-cti' ? cmd.name : undefined;
     const userMsg: Message | null = continuing
       ? null
       : {
@@ -908,6 +932,7 @@ export function ChatPage() {
           sessionId: sid,
           role: 'user',
           content: text,
+          ...(installCommand ? { installCommand } : {}),
           createdAt: new Date().toISOString(),
           ...(files.length > 0 ? { attachments: files } : {}),
         };
@@ -933,6 +958,7 @@ export function ChatPage() {
     tasks.current.set(sid, task);
     setRun(sid, {
       runId: assistantId, running: true, phase: 'preparing', startedAt: Date.now(), text: '', reasoning: '',
+      reconnectAt: 0, reconnectAttempt: 0,
       approval: null, toolCalls: [], budget: null, budgetStopped: false,
     });
     const patchAssistant = (patch: Partial<Message>) => {
@@ -952,12 +978,14 @@ export function ChatPage() {
 
     let accText = '';
     let accReasoning = '';
+    let reasoningStart = 0;
     const pendingToolCards: Array<{
       id: string;
       name: string;
       args: Record<string, unknown>;
       result?: string;
       ok?: boolean;
+      cancelled?: boolean;
     }> = [];
     /** 把当前调用列表转成界面可直接渲染的形状（含已有结果） */
     const liveCards = (): ToolCall[] =>
@@ -967,6 +995,7 @@ export function ChatPage() {
         arguments: t.args,
         result: t.result,
         ok: t.ok,
+        cancelled: t.cancelled,
       }));
 
     let roundsSoFar = 0;
@@ -983,6 +1012,8 @@ export function ChatPage() {
         .filter((d) => SUBAGENT_READONLY_TOOLS.includes(d.name as never));
       const subAgentTool = createSubAgentTool({
         config: {
+          sessionId: sid,
+          networkRecovery: () => useApp.getState().settings.networkRecovery !== false,
           protocol: activeCard.protocol,
           baseUrl: activeCard.baseUrl,
           apiKey: activeCard.apiKey,
@@ -1067,22 +1098,39 @@ export function ChatPage() {
       } catch {
         /* 取不到就用上次的 */
       }
+      try {
+        await loadPlugins(registry, installCommand === 'plugin-cti');
+      } catch (error) {
+        if (installCommand === 'plugin-cti') throw error;
+        toast('error', '加载插件失败 ' + String(error));
+      }
+      const markActive = (serverId: string) => {
+        mcpActiveRef.current[sessionKey] = activateServer(
+          mcpActiveOf(sessionKey), serverId, turnRef.current[sessionKey] ?? turnBase,
+        );
+        activeServers.add(serverId);
+      };
       const mcpSetup = await setupMcp({
         connectedIds: liveMcpIds,
         servers: settings.mcpServers,
         registry,
         activeServers,
         // 模型主动激活时记下轮次（闲置超时按它算）
-        onActivate: (serverId: string) => {
-          mcpActiveRef.current[sessionKey] = activateServer(
-            mcpActiveOf(sessionKey),
-            serverId,
-            turnRef.current[sessionKey] ?? turnBase,
-          );
-          activeServers.add(serverId);
-        },
+        onActivate: markActive,
       });
       const toolToServer = buildToolToServer(mcpSetup.conns, mcpSetup.exposedNames);
+      if (installCommand === 'mcp-cti') {
+        registry.register(mcpInstaller(registry, mcpSetup, {
+          cards: () => useApp.getState().settings.mcpServers,
+          save: persistMcpCard,
+          activated: (id, names) => {
+            markActive(id);
+            const tools = mcpSetup.conns.find(c => c.serverId === id)?.tools ?? [];
+            window.dispatchEvent(new CustomEvent('remindai:mcp-installed', { detail: { id, tools } }));
+            for (const name of names) toolToServer[name] = id;
+          },
+        }));
+      }
       const mcpCatalog = mcpSetup.catalog;
 
       // 注入数量记一条日志：模型说"不知道本机有什么"时，先看这里是不是 0
@@ -1125,6 +1173,20 @@ export function ChatPage() {
       const covered = new Set(memo?.droppedIds ?? []);
       if (memo) logInfo('agent', '[' + sid + '] 复用已校验的摘要，跳过 ' + covered.size + ' 条历史消息');
       const config: AgentConfig = {
+        networkRecovery: {
+          sessionId: sid, runId: assistantId,
+          enabled: () => useApp.getState().settings.networkRecovery !== false,
+          onWait: (attempt, seconds) => {
+            setRun(sid, { reconnectAt: Date.now() + seconds * 1000, reconnectAttempt: attempt }, assistantId);
+          },
+          onReconnect: () => {
+            // 只撤回本次未完成的推理；上一轮已完成的推理与正文保持原样。
+            accReasoning = accReasoning.slice(0, reasoningStart);
+            task.stream(accText, accReasoning);
+            task.setPhase('waiting');
+            setRun(sid, { reconnectAt: 0, reconnectAttempt: 0 }, assistantId);
+          },
+        },
         onRequestStart: () => task.setPhase('waiting'),
         protocol: activeCard.protocol,
         baseUrl: activeCard.baseUrl,
@@ -1173,6 +1235,7 @@ export function ChatPage() {
             summarize: (head, fid) =>
               summarizeWithModel(
                 {
+                  networkRecovery: useApp.getState().settings.networkRecovery,
                   protocol: activeCard.protocol,
                   baseUrl: activeCard.baseUrl,
                   apiKey: activeCard.apiKey,
@@ -1227,8 +1290,8 @@ export function ChatPage() {
         },
         // 手动模式下，写/删/执行这类工具必须先问用户
         needsApproval: (name) =>
-          isManual && registry.requiresApproval(name) &&
-          !useApp.getState().settings.toolGrantsBySession?.[sid]?.includes(name),
+          isManual && (!registry.has(name) || (registry.requiresApproval(name) &&
+            !useApp.getState().settings.toolGrantsBySession?.[sid]?.includes(registry.grantKey(name)))),
         // 同轮并发按「资源冲突」调度：不冲突就能一起跑（写不同文件也行），
         // 撞上同一个资源的写/读才排队；shell 这类黑盒独占。
         footprintOf: (name, args) => toolFootprint(name, args, workspace.path),
@@ -1385,7 +1448,7 @@ export function ChatPage() {
             dbg('tool', `◀ ${ev.callId} ok=${ev.ok}`);
             logInfo(
               'tool',
-              `◀ ${ev.callId} ${ev.ok ? '成功' : '失败'}${
+              `◀ ${ev.callId} ${ev.cancelled ? '已停止' : ev.ok ? '成功' : '失败'}${
                 ev.result ? ` · ${String(ev.result).slice(0, 200)}` : ''
               }`,
             );
@@ -1393,6 +1456,7 @@ export function ChatPage() {
             if (card) {
               card.result = ev.result;
               card.ok = ev.ok;
+              card.cancelled = ev.cancelled;
             }
             setRun(sid, { toolCalls: liveCards() }, assistantId);
             // 存一份给下一条用户消息用（tool 结果不进 store 的消息列表）
@@ -1403,6 +1467,7 @@ export function ChatPage() {
             break;
           }
           case 'turn_start':
+            reasoningStart = accReasoning.length;
             // 累计绝对轮次：下一次发消息时拿它当基准，账本才能跨消息算闲置
             turnRef.current[sessionKey] = turnBase + ev.turn;
             break;
@@ -1557,7 +1622,8 @@ export function ChatPage() {
       }
       delete runningAssistantRef.current[sid];
 
-      setRun(sid, { running: false, text: '', reasoning: '', toolCalls: [], approval: null }, assistantId);
+      setRun(sid, { running: false, text: '', reasoning: '', toolCalls: [], approval: null,
+        reconnectAt: 0, reconnectAttempt: 0 }, assistantId);
       const taskCompleted = doneReason === 'completed' && !controller.signal.aborted && pendingToolCards.length > 0;
       patchAssistant({
         content: accText,
@@ -1571,17 +1637,7 @@ export function ChatPage() {
           ? { completed: true, completedAt: new Date().toISOString() }
           : {}),
         producedFiles: collectProducedFiles(pendingToolCards),
-        toolCalls: pendingToolCards.length
-          ? pendingToolCards.map((t) => ({
-              id: t.id,
-              name: t.name,
-              arguments: t.args,
-              // 之前只存了 id/name/arguments，工具的返回被丢在这里，
-              // 所以界面上永远看不到结果。补上。
-              result: t.result,
-              ok: t.ok,
-            }))
-          : undefined,
+        toolCalls: pendingToolCards.length ? liveCards() : undefined,
       });
 
       // 任务完成时如果窗口在后台，发一条系统通知
@@ -1599,6 +1655,7 @@ export function ChatPage() {
       // 用同一张模型卡；失败静默（记忆是锦上添花，不能拖垮对话）；用户中止的轮次不抽。
       if (
         settings.embedding.memoryStore &&
+        doneReason === 'completed' &&
         !controller.signal.aborted &&
         activeCard &&
         accText.trim()
@@ -1607,7 +1664,7 @@ export function ChatPage() {
           ? (history.filter((m) => m.role === 'user').slice(-1)[0]?.content ?? '')
           : text;
         void extractMemoriesFromTurn({
-          target: activeCard,
+          target: { ...activeCard, networkRecovery: current.settings.networkRecovery },
           userText: turnUserText,
           assistantText: accText,
           scope: memoryScope(workspace.id),

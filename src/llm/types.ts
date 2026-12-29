@@ -2,6 +2,8 @@
 import type { LlmProtocol } from '@/core/types';
 
 export interface LlmRequest {
+  /** 主对话的网络重试由外层按轮管理，避免两层退避叠加。 */
+  agentAttempt?: boolean;
   protocol: LlmProtocol;
   baseUrl: string;
   apiKey: string;
@@ -122,5 +124,5 @@ export function looksLikeMaxTokensRejected(message: string): boolean {
 
 /** 是否为可重试的瞬时错误 */
 export function isRetryableStatus(status: number): boolean {
-  return status === 502 || status === 503 || status === 504 || status === 429;
+  return status === 408 || status === 502 || status === 503 || status === 504 || status === 429;
 }

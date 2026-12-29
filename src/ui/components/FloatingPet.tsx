@@ -18,7 +18,7 @@ import { Live2dCanvas } from '@/ui/components/Live2dCanvas';
 import { live2dBridge } from '@/ui/components/live2dBridge';
 import { applyEmotion } from '@/core/live2d_emotions';
 import { api } from '@/ui/api';
-import { streamWithRecovery } from '@/llm/client';
+import { bufferedResponse } from '@/llm/buffered';
 import { shouldSpeak } from '@/core/system';
 import { speakWithEngine } from '@/core/tts';
 import { petSystemPrompt } from '@/core/pet_prompt';
@@ -511,7 +511,7 @@ export function FloatingPet() {
     let text = '';
 
     try {
-      for await (const ev of streamWithRecovery({
+      for await (const ev of bufferedResponse({
         protocol: card.protocol,
         baseUrl: card.baseUrl,
         apiKey: card.apiKey,
@@ -523,7 +523,7 @@ export function FloatingPet() {
         tools: [],
         maxOutputTokens: Math.min(card.maxOutputTokens || 512, 800),
         signal: ac.signal,
-      })) {
+      }, '宠物对话', useApp.getState().settings.networkRecovery !== false)) {
         if (ev.type === 'text') text += ev.text;
         if (ev.type === 'done' && ev.text) text = ev.text;
       }

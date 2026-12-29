@@ -4,13 +4,34 @@ type History = Record<string, Message[]>;
 export const archiveKey = (sid: string) => '@fork/' + sid;
 export const versionOf = (m: Message) => m.forkVersion ?? m.id;
 
+const sourceOf = (s: Session) => s.forkSourceId ?? s.parentId;
+
+/** 侧栏归属和快照来源分开。兼容旧版已有多层分支的会话。 */
+export function branchPlacement(sessions: Session[], source: Session) {
+  const byId = new Map(sessions.map(s => [s.id, s]));
+  const seen = new Set<string>();
+  let root = source;
+  while (root.parentId) {
+    const parent = byId.get(root.parentId);
+    if (!parent || parent.workspaceId !== source.workspaceId || seen.has(root.id)) {
+      throw new Error('分支所属的原对话缺失或无效');
+    }
+    seen.add(root.id);
+    root = parent;
+  }
+  const highest = sessionTree(sessions, root.id).reduce(
+    (n, row) => Math.max(n, row.session.branchIndex ?? 0), 0,
+  );
+  return { parentId: root.id, branchIndex: highest + 1 };
+}
+
 /** 只有已被引用的消息被替换或移除时，才把旧版本写入共享档案。 */
 export function replaceHistory(
   sessions: Session[], history: History, sid: string, next: Message[], uid: () => string,
 ): History {
   const used = new Set<string>();
   for (const child of sessions) {
-    if (child.parentId === sid) for (const ref of child.forkRefs ?? []) used.add(ref);
+    if (sourceOf(child) === sid) for (const ref of child.forkRefs ?? []) used.add(ref);
   }
   const result = { ...history, [sid]: next };
   if (!used.size) return result;
@@ -34,7 +55,8 @@ export function inheritedHistory(sessions: Session[], history: History, sid: str
   const seen = new Set<string>();
   const segments: Message[][] = [];
   while (current?.forkRefs) {
-    const parent: Session | undefined = current.parentId ? byId.get(current.parentId) : undefined;
+    const sourceId = sourceOf(current);
+    const parent: Session | undefined = sourceId ? byId.get(sourceId) : undefined;
     if (!parent || parent.workspaceId !== current.workspaceId || seen.has(current.id)) {
       throw new Error('分支来源缺失或无效，无法还原上下文');
     }

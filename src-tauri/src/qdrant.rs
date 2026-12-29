@@ -290,7 +290,7 @@ impl QdrantManager {
 
 /// GET /readyz —— Qdrant 就绪探针
 pub fn http_ok(port: u16) -> bool {
-    ureq::get(&format!("http://127.0.0.1:{port}/readyz"))
+    crate::outbound::agent().get(&format!("http://127.0.0.1:{port}/readyz"))
         .timeout(std::time::Duration::from_secs(2))
         .call()
         .map(|r| r.status() == 200)
@@ -303,7 +303,7 @@ fn probe(port: u16) -> (String, u64, u64) {
     let mut collections = 0u64;
     let mut points = 0u64;
 
-    if let Ok(resp) = ureq::get(&format!("http://127.0.0.1:{port}/"))
+    if let Ok(resp) = crate::outbound::agent().get(&format!("http://127.0.0.1:{port}/"))
         .timeout(std::time::Duration::from_secs(3))
         .call()
     {
@@ -316,7 +316,7 @@ fn probe(port: u16) -> (String, u64, u64) {
         }
     }
 
-    if let Ok(resp) = ureq::get(&format!("http://127.0.0.1:{port}/collections"))
+    if let Ok(resp) = crate::outbound::agent().get(&format!("http://127.0.0.1:{port}/collections"))
         .timeout(std::time::Duration::from_secs(3))
         .call()
     {
@@ -331,7 +331,7 @@ fn probe(port: u16) -> (String, u64, u64) {
                 for c in list.iter().take(20) {
                     if let Some(name) = c.get("name").and_then(|n| n.as_str()) {
                         let url = format!("http://127.0.0.1:{port}/collections/{name}");
-                        if let Ok(r) = ureq::get(&url)
+                        if let Ok(r) = crate::outbound::agent().get(&url)
                             .timeout(std::time::Duration::from_secs(2))
                             .call()
                         {
@@ -360,7 +360,7 @@ fn probe(port: u16) -> (String, u64, u64) {
 pub const MEMORY_COLLECTION: &str = "remindai_memory";
 
 fn http_put(url: &str, body: &serde_json::Value) -> Result<(), String> {
-    match ureq::put(url)
+    match crate::outbound::agent().put(url)
         .timeout(std::time::Duration::from_secs(15))
         .set("Content-Type", "application/json")
         .send_json(body.clone())
@@ -372,7 +372,7 @@ fn http_put(url: &str, body: &serde_json::Value) -> Result<(), String> {
 }
 
 fn http_post(url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-    match ureq::post(url)
+    match crate::outbound::agent().post(url)
         .timeout(std::time::Duration::from_secs(15))
         .set("Content-Type", "application/json")
         .send_json(body.clone())
@@ -389,7 +389,7 @@ pub fn ensure_collection(port: u16, dim: usize) -> Result<(), String> {
     let base = format!("http://127.0.0.1:{port}/collections/{MEMORY_COLLECTION}");
 
     // 已存在则检查维度
-    if let Ok(resp) = ureq::get(&base)
+    if let Ok(resp) = crate::outbound::agent().get(&base)
         .timeout(std::time::Duration::from_secs(5))
         .call()
     {
@@ -407,7 +407,7 @@ pub fn ensure_collection(port: u16, dim: usize) -> Result<(), String> {
                     return Ok(());
                 }
                 // 维度不匹配：旧向量对这个嵌入模型没用了，重建
-                let _ = ureq::delete(&base)
+                let _ = crate::outbound::agent().delete(&base)
                     .timeout(std::time::Duration::from_secs(10))
                     .call();
             }

@@ -21,6 +21,10 @@ use tauri::Emitter;
 
 use crate::{err, ok, ApiResult};
 
+pub(crate) fn has_running() -> bool {
+    streams().lock().map(|m| !m.is_empty()).unwrap_or(true)
+}
+
 /// 每条流一个取消标志
 fn streams() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     static S: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
@@ -74,15 +78,16 @@ pub fn llm_stream(
 
     let app2 = app.clone();
     std::thread::spawn(move || {
-        let mut req = ureq::post(&url)
+        let mut req = crate::outbound::agent().post(&url)
             // ureq 2.x 只有一个 timeout，作用于每次读写。
             // 之前是 30s —— 模型思考时静默超过 30 秒就被判成断线，
             // 报 os error 10060。放宽到 5 分钟，真要中断靠 cancel 标志。
-            .timeout(std::time::Duration::from_secs(300))
-            .set("User-Agent", "RemindAI/2.0");
+            .timeout(std::time::Duration::from_secs(300));
 
         for (k, v) in &hdrs {
-            req = req.set(k, v);
+            if crate::outbound::custom_header(k, v) {
+                req = req.set(k, v);
+            }
         }
 
         // 先只等到响应头，然后逐行读 body

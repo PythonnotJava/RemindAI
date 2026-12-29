@@ -1142,7 +1142,7 @@ fn handle_ws(
                     policy = p;
                 }
                 Err(msg) => {
-                    send_json(&mut ws, &serde_json::json!({"type":"error","message":msg}));
+                    send_json(&mut ws, &serde_json::json!({"type":"error","auth_failed":true,"message":msg}));
                     break;
                 }
             }
@@ -2198,16 +2198,20 @@ const SPA_JS: &str = r##"
   }
 
   function connect() {
+    closingByUs = false;
+    clearTimeout(reconnectTimer);
     if (!token) {
       token = window.prompt('请输入访问令牌（在 RemindAI 的「服务」页为你的 IP 生成）') || '';
       if (!token) { setStatus('未连接', 'err'); return; }
       localStorage.setItem(LS_TOKEN, token);
     }
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(proto + '//' + location.host + '/ws');
-    ws.onopen = function () { ws.send(JSON.stringify({ type: 'auth', token: token })); };
-    ws.onmessage = onMessage;
+    var socket = ws = new WebSocket(proto + '//' + location.host + '/ws');
+    ws.onopen = function () { if (ws !== socket) return; ws.send(JSON.stringify({ type: 'auth', token: token })); };
+    ws.onmessage = function (ev) { if (ws === socket) onMessage(ev); };
     ws.onclose = function () {
+      if (ws !== socket) return;
+      clearInterval(heartbeat);
       busy = false;
       el.send.disabled = false;
       if (closingByUs) return;
@@ -2218,6 +2222,7 @@ const SPA_JS: &str = r##"
       reconnectTimer = setTimeout(connect, Math.min(3000 * retry, 15000));
     };
     ws.onerror = function () {
+      if (ws !== socket) return;
       setStatus('连接出错', 'err');
     };
 
@@ -2270,7 +2275,8 @@ const SPA_JS: &str = r##"
       var msg = m.message || '出错了';
       // 令牌不对（或这个 IP 没被允许）时清掉本地令牌并让用户重新输入，
       // 否则页面会一直卡在「invalid token」而无处可改。
-      if (/token|令牌|允许|暂停/.test(msg)) {
+      if (m.auth_failed === true) {
+        closingByUs = true;
         localStorage.removeItem(LS_TOKEN);
         token = '';
         var again = window.prompt('访问失败：' + msg +
@@ -3152,6 +3158,8 @@ mod spa_features {
     #[test]
     fn reconnects_and_keeps_alive() {
         // 之前的坑：空闲 30 秒被服务端判死，页面只显示「已断开」，发送静默失效
+        assert!(SPA_JS.contains("m.auth_failed === true"));
+        assert!(SPA_JS.contains("if (ws !== socket) return;"));
         assert!(SPA_JS.contains("reconnectTimer"), "没有自动重连");
         assert!(SPA_JS.contains("heartbeat"), "没有心跳");
         assert!(SPA_JS.contains("'ping'"), "心跳没有实际发送");

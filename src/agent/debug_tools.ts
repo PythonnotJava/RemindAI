@@ -491,7 +491,7 @@ const waitForWindow: ToolPlugin = {
       },
     },
   },
-  async execute(args) {
+  async execute(args, ctx) {
     const title = typeof args.title === 'string' ? args.title.trim().toLowerCase() : '';
     const pid = typeof args.pid === 'number' ? args.pid : undefined;
     if (!title && pid === undefined) {
@@ -503,6 +503,7 @@ const waitForWindow: ToolPlugin = {
     const timeout = Math.min(120_000, Math.max(500, Number(args.timeout_ms ?? 15_000)));
     const started = Date.now();
     for (;;) {
+      ctx.signal?.throwIfAborted();
       const all = await call<WindowInfo[]>('debug_list_windows');
       const hit = all.find((w) => {
         if (pid !== undefined && w.pid !== pid) return false;

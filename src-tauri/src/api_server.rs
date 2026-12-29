@@ -959,7 +959,7 @@ fn forward(
     let payload = gateway::build_upstream_payload(client, body, &up.model, false);
     let (url, header, value) = upstream_target(up);
 
-    let resp = ureq::post(&url)
+    let resp = crate::outbound::agent().post(&url)
         .set("Content-Type", "application/json")
         .set(&header, &value)
         .timeout(std::time::Duration::from_secs(120))
@@ -1048,7 +1048,7 @@ fn stream_response(
         let payload = gateway::build_upstream_payload(client, &body_owned, &up_owned.model, true);
         let (url, header, value) = upstream_target(&up_owned);
 
-        let resp = ureq::post(&url)
+        let resp = crate::outbound::agent().post(&url)
             .set("Content-Type", "application/json")
             .set(&header, &value)
             .timeout(std::time::Duration::from_secs(300))

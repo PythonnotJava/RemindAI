@@ -3403,7 +3403,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remindai-v2"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
@@ -3414,6 +3414,7 @@ dependencies = [
  "pdf-extract",
  "rusqlite",
  "rust_xlsxwriter",
+ "semver",
  "serde",
  "serde_json",
  "tauri",

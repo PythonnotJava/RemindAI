@@ -10,10 +10,13 @@
 
 import type { LlmProtocol } from '@/core/types';
 import type { WireMessage, WireTool } from '@/llm/types';
+import { backgroundRecovery } from './network_recovery';
 import { runAgent } from './loop';
 import { compactMessages, summarizeWithModel } from './context';
 
 export interface SubAgentConfig {
+  sessionId?: string;
+  networkRecovery?: () => boolean;
   protocol: LlmProtocol;
   baseUrl: string;
   apiKey: string;
@@ -123,7 +126,8 @@ export async function runSubAgent(opts: RunSubAgentOptions): Promise<SubAgentRes
 
   // 把外部 signal 也接进来，让用户点"停止"能连带中止子 Agent
   const onOuterAbort = () => controller.abort();
-  opts.signal?.addEventListener('abort', onOuterAbort, { once: true });
+  if (opts.signal?.aborted) controller.abort();
+  else opts.signal?.addEventListener('abort', onOuterAbort, { once: true });
 
   /**
    * 只读闸门。
@@ -156,6 +160,7 @@ export async function runSubAgent(opts: RunSubAgentOptions): Promise<SubAgentRes
   try {
     for await (const ev of runAgent(
       {
+        networkRecovery: backgroundRecovery('sub:' + (config.sessionId ?? 'local'), config.networkRecovery ?? (() => true)),
         protocol: config.protocol,
         baseUrl: config.baseUrl,
         apiKey: config.apiKey,
@@ -180,6 +185,7 @@ export async function runSubAgent(opts: RunSubAgentOptions): Promise<SubAgentRes
             summarize: (head, fid) =>
               summarizeWithModel(
                 {
+                  networkRecovery: config.networkRecovery?.(),
                   protocol: config.protocol,
                   baseUrl: config.baseUrl,
                   apiKey: config.apiKey,

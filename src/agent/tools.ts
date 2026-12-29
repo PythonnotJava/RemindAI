@@ -1,8 +1,6 @@
 // 工具注册表 —— 插件系统的核心。
 //
-// 设计目标：所有工具（内置的、未来第三方的）都实现同一个 ToolPlugin 接口，
-// 通过同一个 registry 注册。现在不接插件加载，但注册表本身就是插件契约，
-// 将来只要多一个 `loadExternalPlugins()` 即可，调用方零改动。
+// 内置工具和第三方工具都实现 ToolPlugin，桌面对话在各自的注册表中加载插件。
 
 import type { PluginContext, ToolPlugin, ToolResult } from '@/core/types';
 import { api } from '@/ui/api';
@@ -86,6 +84,12 @@ export class ToolRegistry {
 
   has(name: string): boolean {
     return this.plugins.has(name);
+  }
+
+  // Never transfer a grant to newly installed code with the same public name.
+  grantKey(name: string): string {
+    const id = this.plugins.get(name)?.id;
+    return id?.startsWith('plugin.') || id?.startsWith('mcp.') ? id : name;
   }
 
   requiresApproval(name: string): boolean {
@@ -265,7 +269,7 @@ const searchFiles: ToolPlugin = {
         caseInsensitive: args.case_insensitive as boolean | undefined,
         fixedStrings: args.fixed_strings as boolean | undefined,
         context: args.context as number | undefined,
-      });
+      }, ctx.signal);
       return { ok: true, content: json(res) };
     } catch (e) {
       // 参数错误、超时等不能改用范围更广、语义不同的搜索来掩盖。
@@ -333,6 +337,7 @@ const runCompact: ToolPlugin = {
       ctx.workspacePath,
       String(args.command ?? ''),
       args.timeout_ms as number | undefined,
+      ctx.signal,
     );
     return {
       ok: !out.timed_out,
@@ -368,6 +373,7 @@ const shellExec: ToolPlugin = {
       ctx.workspacePath,
       String(args.command ?? ''),
       args.timeout_ms as number | undefined,
+      ctx.signal,
     );
     const ok = out.exit_code === 0 && !out.timed_out;
     const truncated = Boolean(out.output_still_open) || /…\[中间省略 \d+ 字节\]…/.test(out.stdout + out.stderr);
@@ -596,11 +602,12 @@ async function runWithFallback(
   scriptPath: string,
   interpreters: string[],
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<RunOut> {
   let last: RunOut | null = null;
 
   for (const bin of interpreters) {
-    const out = await api.exec(workspace, `${bin} "${scriptPath}"`, timeoutMs);
+    const out = await api.exec(workspace, `${bin} "${scriptPath}"`, timeoutMs, signal);
     const r: RunOut = {
       interpreter: bin,
       exit_code: out.exit_code,
@@ -642,7 +649,7 @@ async function runScript(
   const rel = `.toolshell/tmp/run-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
   await api.fsWrite(ctx.workspacePath, rel, code, 'overwrite');
   try {
-    const r = await runWithFallback(ctx.workspacePath, rel, interpreters, timeoutMs);
+    const r = await runWithFallback(ctx.workspacePath, rel, interpreters, timeoutMs, ctx.signal);
     const ok = r.exit_code === 0 && !r.timed_out;
     return { ok, content: json({ script: rel, ...r }) };
   } finally {
@@ -745,7 +752,7 @@ const runParallel: ToolPlugin = {
     const settled = await Promise.all(
       list.map(async (cmd) => {
         try {
-          const out = await api.exec(ctx.workspacePath, cmd, timeout);
+          const out = await api.exec(ctx.workspacePath, cmd, timeout, ctx.signal);
           return {
             command: cmd,
             exit_code: out.exit_code,
@@ -823,7 +830,7 @@ const systemEnv: ToolPlugin = {
             : '',
         now: new Date().toISOString(),
         platform:
-          typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
+          typeof navigator !== 'undefined' && (/^Win/i.test(navigator.platform) || /Windows/i.test(navigator.userAgent))
             ? 'windows'
             : 'other',
       }),
@@ -1185,11 +1192,11 @@ interface GitOut {
 }
 
 async function git(
-  workspace: string,
+  ctx: PluginContext,
   args: string,
   timeoutMs?: number,
 ): Promise<GitOut> {
-  const out = await api.exec(workspace, `git ${args}`, timeoutMs ?? 60000);
+  const out = await api.exec(ctx.workspacePath, `git ${args}`, timeoutMs ?? 60000, ctx.signal);
   return {
     ok: out.exit_code === 0,
     exit_code: out.exit_code,
@@ -1230,7 +1237,7 @@ const worktreeStart: ToolPlugin = {
     const dir = `.toolshell/worktrees/${name}`;
     const base = args.base ? ` ${String(args.base)}` : '';
     const r = await git(
-      ctx.workspacePath,
+      ctx,
       `worktree add "${dir}" -b "${name}"${base}`,
     );
     return {
@@ -1249,7 +1256,7 @@ const worktreeList: ToolPlugin = {
     parameters: { type: 'object', properties: {} },
   },
   async execute(_args, ctx) {
-    const r = await git(ctx.workspacePath, 'worktree list --porcelain');
+    const r = await git(ctx, 'worktree list --porcelain');
     return { ok: r.ok, content: json({ ...r }) };
   },
 };
@@ -1276,10 +1283,10 @@ const worktreeFinish: ToolPlugin = {
     if (!name) return { ok: false, content: json({ error: '名字非法' }) };
 
     const dir = `.toolshell/worktrees/${name}`;
-    const rm = await git(ctx.workspacePath, `worktree remove "${dir}" --force`);
+    const rm = await git(ctx, `worktree remove "${dir}" --force`);
     let branch = null;
     if (args.delete_branch) {
-      branch = await git(ctx.workspacePath, `branch -d "${name}"`);
+      branch = await git(ctx, `branch -d "${name}"`);
     }
     return { ok: rm.ok, content: json({ removed: dir, remove: rm, branch }) };
   },
@@ -1303,10 +1310,10 @@ const worktreeCheckpoint: ToolPlugin = {
     const msg = String(args.message ?? '').replace(/"/g, "'").slice(0, 200);
     if (!msg.trim()) return { ok: false, content: json({ error: 'message 不能为空' }) };
 
-    const add = await git(ctx.workspacePath, 'add -A');
+    const add = await git(ctx, 'add -A');
     if (!add.ok) return { ok: false, content: json({ step: 'add', ...add }) };
 
-    const commit = await git(ctx.workspacePath, `commit -m "${msg}" --no-verify`);
+    const commit = await git(ctx, `commit -m "${msg}" --no-verify`);
     return { ok: commit.ok, content: json({ message: msg, commit }) };
   },
 };
@@ -1324,7 +1331,7 @@ const worktreeListCheckpoints: ToolPlugin = {
   },
   async execute(args, ctx) {
     const n = Math.max(1, Math.min(100, Number(args.limit ?? 20)));
-    const r = await git(ctx.workspacePath, `log --oneline -n ${n}`);
+    const r = await git(ctx, `log --oneline -n ${n}`);
     return { ok: r.ok, content: json({ ...r }) };
   },
 };
@@ -1352,7 +1359,7 @@ const worktreeRevert: ToolPlugin = {
       return { ok: false, content: json({ error: 'ref 非法' }) };
     }
     const cmd = args.hard ? `reset --hard ${ref}` : `revert --no-edit ${ref}`;
-    const r = await git(ctx.workspacePath, cmd);
+    const r = await git(ctx, cmd);
     return { ok: r.ok, content: json({ ref, mode: args.hard ? 'hard' : 'revert', ...r }) };
   },
 };
@@ -1366,9 +1373,9 @@ const worktreeDiff: ToolPlugin = {
     parameters: { type: 'object', properties: {} },
   },
   async execute(_args, ctx) {
-    const branch = await git(ctx.workspacePath, 'rev-parse --abbrev-ref HEAD');
-    const status = await git(ctx.workspacePath, 'status --porcelain');
-    const stat = await git(ctx.workspacePath, 'diff --stat HEAD');
+    const branch = await git(ctx, 'rev-parse --abbrev-ref HEAD');
+    const status = await git(ctx, 'status --porcelain');
+    const stat = await git(ctx, 'diff --stat HEAD');
     return {
       ok: branch.ok,
       content: json({

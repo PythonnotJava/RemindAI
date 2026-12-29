@@ -13,10 +13,12 @@
 //! - **sse**：先 GET 一条事件流，从中拿到 endpoint，再把请求 POST 过去，
 //!   响应从事件流回来（需要后台读线程 + 请求/响应配对）。
 
+use crate::foreground::Job;
+use crate::outbound::curl;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -27,21 +29,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 type PendingMap = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-fn curl() -> Command {
-    let mut c = Command::new("curl");
-    #[cfg(windows)]
-    c.creation_flags(CREATE_NO_WINDOW);
-    c
-}
-
 pub struct RemoteConn {
     pub transport: String,
-    pub headers: HashMap<String, String>,
+    headers: HashMap<String, String>,
     session_id: Mutex<Option<String>>,
     /// sse 模式下的事件流 endpoint（由服务端 event: endpoint 给出）
     endpoint: Arc<Mutex<Option<String>>>,
@@ -105,7 +95,8 @@ fn extract_json(body: &str) -> Option<Value> {
 }
 
 impl RemoteConn {
-    pub fn new(transport: &str, headers: HashMap<String, String>) -> Self {
+    pub fn new(transport: &str, mut headers: HashMap<String, String>) -> Self {
+        headers.retain(|k, v| crate::outbound::custom_header(k, v));
         Self {
             transport: transport.to_string(),
             headers,
@@ -133,7 +124,7 @@ impl RemoteConn {
     }
 
     /// POST 一段 JSON，返回 (status, headers, body)
-    fn post(&self, url: &str, body: &str) -> Result<(u16, HashMap<String, String>, String), String> {
+    fn post(&self, job: &Job, url: &str, body: &str) -> Result<(u16, HashMap<String, String>, String), String> {
         let session = self.session_id.lock().unwrap().clone();
         let mut cmd = curl();
         cmd.args(["-sS", "-i", "--max-time", "60", "-X", "POST"]);
@@ -146,14 +137,7 @@ impl RemoteConn {
             url,
         ]);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败：{e}"))?;
-        if let Some(mut si) = child.stdin.take() {
-            si.write_all(body.as_bytes())
-                .map_err(|e| format!("写入 curl 失败：{e}"))?;
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("等待 curl 失败：{e}"))?;
+        let out = post_output(cmd, body.as_bytes(), job)?;
         let raw = String::from_utf8_lossy(&out.stdout).to_string();
         let (status, headers, body) = split_response(&raw);
         if status == 0 {
@@ -235,6 +219,18 @@ impl RemoteConn {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.request_for(url, &Job::default(), method, params, timeout)
+    }
+
+    fn request_for(
+        &self,
+        url: &str,
+        job: &Job,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        job.check()?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let payload = serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": method, "params": params
@@ -250,7 +246,9 @@ impl RemoteConn {
                 .ok_or("事件流还没给出 endpoint")?;
             let (tx, rx): (Sender<Value>, Receiver<Value>) = mpsc::channel();
             self.pending.lock().unwrap().insert(id, tx);
-            let (status, _, body) = self.post(&endpoint, &payload)?;
+            let (status, _, body) = self.post(job, &endpoint, &payload).inspect_err(|_| {
+                self.pending.lock().unwrap().remove(&id);
+            })?;
             if status >= 400 {
                 self.pending.lock().unwrap().remove(&id);
                 return Err(format!("MCP 服务返回 HTTP {status}：{}", body.chars().take(200).collect::<String>()));
@@ -262,10 +260,11 @@ impl RemoteConn {
                     return unwrap_result(v);
                 }
             }
-            return match rx.recv_timeout(timeout) {
+            return match job.recv(&rx, timeout) {
                 Ok(v) => unwrap_result(v),
                 Err(RecvTimeoutError::Timeout) => {
                     self.pending.lock().unwrap().remove(&id);
+                    job.check()?;
                     Err(format!("MCP 请求 {method} 超时"))
                 }
                 Err(RecvTimeoutError::Disconnected) => Err("MCP 事件流已断开".into()),
@@ -285,11 +284,7 @@ impl RemoteConn {
             url,
         ]);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败：{e}"))?;
-        if let Some(mut si) = child.stdin.take() {
-            si.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        let out = post_output(cmd, payload.as_bytes(), job)?;
         let raw = String::from_utf8_lossy(&out.stdout).to_string();
         let (status, headers, body) = split_response(&raw);
         if let Some(sid) = headers.get("mcp-session-id") {
@@ -331,7 +326,7 @@ impl RemoteConn {
         } else {
             url.to_string()
         };
-        let (status, _, _) = self.post(&target, &payload)?;
+        let (status, _, _) = self.post(&Job::default(), &target, &payload)?;
         if status >= 400 {
             return Err(format!("通知 {method} 失败：HTTP {status}"));
         }
@@ -359,7 +354,7 @@ impl RemoteConn {
             serde_json::json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": { "name": "RemindAI", "version": "2.0.1" }
+                "clientInfo": { "name": "RemindAI", "version": env!("CARGO_PKG_VERSION") }
             }),
             REQUEST_TIMEOUT,
         )?;
@@ -385,9 +380,15 @@ impl RemoteConn {
             .unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub fn call(&self, url: &str, tool: &str, args: Value) -> Result<Value, String> {
-        self.request(
+        self.call_for(&Job::default(), url, tool, args)
+    }
+
+    pub fn call_for(&self, job: &Job, url: &str, tool: &str, args: Value) -> Result<Value, String> {
+        self.request_for(
             url,
+            job,
             "tools/call",
             serde_json::json!({ "name": tool, "arguments": args }),
             REQUEST_TIMEOUT,
@@ -398,8 +399,55 @@ impl RemoteConn {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(mut c) = self.stream_child.lock().unwrap().take() {
             let _ = c.kill();
+            let _ = c.wait();
         }
     }
+}
+
+impl Drop for RemoteConn {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// Only this POST's curl is disposable. The persistent SSE reader belongs to
+// the whole server and must survive an individual conversation's Stop.
+fn post_output(mut cmd: std::process::Command, body: &[u8], job: &Job) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    job.check()?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败：{e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    std::thread::scope(|scope| {
+        let send = scope.spawn(move || stdin.write_all(body));
+        let read = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let errors = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if !job.cancelled() => std::thread::sleep(Duration::from_millis(30)),
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    job.check()?;
+                    return Err(format!("等待 curl 失败：{result:?}"));
+                }
+            }
+        };
+        send.join().unwrap().map_err(|e| e.to_string())?;
+        Ok(std::process::Output {
+            status,
+            stdout: read.join().unwrap().map_err(|e| e.to_string())?,
+            stderr: errors.join().unwrap().map_err(|e| e.to_string())?,
+        })
+    })
 }
 
 fn unwrap_result(v: Value) -> Result<Value, String> {
@@ -427,6 +475,19 @@ mod url {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_headers_preserve_auth_but_cannot_override_identity() {
+        for transport in ["http", "sse"] {
+            let conn = RemoteConn::new(transport, HashMap::from([
+                ("UsEr-AgEnT".into(), "another client".into()),
+                ("Authorization".into(), "Bearer example".into()),
+            ]));
+            let args = conn.header_args(None);
+            assert!(args.iter().any(|arg| arg == "Authorization: Bearer example"));
+            assert!(!args.iter().any(|arg| arg.to_ascii_lowercase().starts_with("user-agent:")));
+        }
+    }
 
     #[test]
     fn 解析_http_响应头与体() {

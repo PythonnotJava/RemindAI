@@ -808,7 +808,7 @@ fn live_long_memory_embedding_db_and_qdrant() {
 
     let embed = |texts: &[&str]| -> Vec<Vec<f32>> {
         let body = serde_json::json!({ "model": model, "input": texts });
-        let resp = ureq::post(&url)
+        let resp = crate::outbound::agent().post(&url)
             .timeout(std::time::Duration::from_secs(60))
             .set("Content-Type", "application/json")
             .set("Authorization", &format!("Bearer {key}"))

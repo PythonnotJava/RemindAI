@@ -11,7 +11,7 @@
 
 import type { LlmProtocol } from '@/core/types';
 import type { WireMessage, WireTool } from '@/llm/types';
-import { streamWithRecovery } from '@/llm/client';
+import { bufferedResponse } from '@/llm/buffered';
 import { cacheUsageLog } from '@/llm/cache_usage';
 import { log } from '@/core/log';
 
@@ -318,6 +318,7 @@ export async function compactMessages(
 
 /** 做摘要需要的模型端点（和主对话用同一张卡） */
 export interface LlmTarget {
+  networkRecovery?: boolean;
   protocol: LlmProtocol;
   baseUrl: string;
   apiKey: string;
@@ -498,7 +499,7 @@ async function summarizePart(
     completionTokens = 0;
     let cacheReadTokens: number | undefined;
     try {
-      for await (const ev of streamWithRecovery({
+      for await (const ev of bufferedResponse({
         protocol: target.protocol,
         baseUrl: target.baseUrl,
         apiKey: target.apiKey,
@@ -507,7 +508,7 @@ async function summarizePart(
         tools: [],
         maxOutputTokens: budget,
         signal: signal ?? new AbortController().signal,
-      })) {
+      }, '摘要', target.networkRecovery !== false && attempt === 0)) {
         if (ev.type === 'text') {
           text += ev.text;
         } else if (ev.type === 'done') {

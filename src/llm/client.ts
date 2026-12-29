@@ -18,6 +18,7 @@ import {
 } from './types';
 import type { LlmProtocol } from '@/core/types';
 import { log } from '@/core/log';
+import { transient } from './retry';
 
 /** 输出预算降档阶梯：被拒后逐级下降 */
 const MAX_TOKENS_LADDER = [64_000, 32_000, 16_384, 8_192, 4_096];
@@ -98,21 +99,24 @@ export async function* streamWithRecovery(
       return;
     } catch (err) {
       const e = err instanceof Error ? err : new Error(String(err));
+      req.signal?.throwIfAborted();
       if (e.name === 'AbortError') throw e;
 
       // 用户已经看到内容了，不再重试
       if (emitted) throw e;
 
+      const status = (e as Error & { status?: number }).status ?? Number(/^HTTP (\d{3})/.exec(e.message)?.[1]);
+      if (status === 401 || status === 403) throw e;
       // 上下文超限：交给上层压缩
       if (looksLikeContextOverflow(e.message)) {
         throw new ContextOverflowError(e.message);
       }
 
       // max_tokens 被拒：降档重试
-      if (looksLikeMaxTokensRejected(e.message) && degrade < MAX_TOKENS_LADDER.length - 1) {
-        degrade++;
-        const next = MAX_TOKENS_LADDER[degrade] ?? 4096;
-        if (next < maxTokens) {
+      if ((!status || status === 400 || status === 422) && looksLikeMaxTokensRejected(e.message)) {
+        while (degrade < MAX_TOKENS_LADDER.length && MAX_TOKENS_LADDER[degrade]! >= maxTokens) degrade++;
+        const next = MAX_TOKENS_LADDER[degrade++];
+        if (next !== undefined && next < maxTokens) {
           log('warn', 'llm', `max_tokens=${maxTokens} 被拒，降档到 ${next} 重试：${brief(e.message)}`);
           maxTokens = next;
           continue;
@@ -122,11 +126,11 @@ export async function* streamWithRecovery(
 
       // 鉴权/参数这类错误重试也没用，直接抛给用户看真实原因。
       // （401 重试 3 次只会让人以为"卡住了"，而且白白多打三次上游。）
-      const status = (e as Error & { status?: number }).status;
       if (typeof status === 'number' && status >= 400 && !isRetryableStatus(status)) {
         throw e;
       }
 
+      if (baseReq.agentAttempt || !transient(e)) throw e;
       // 传输层错误：退避重试
       const delay = RETRY_DELAYS[retry];
       if (delay !== undefined) {

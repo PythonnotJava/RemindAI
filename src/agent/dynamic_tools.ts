@@ -462,7 +462,7 @@ export interface McpConnectionSnapshot {
   serverName: string;
   tools: McpToolDef[];
   /** 调用实现：不同传输方式由调用方注入 */
-  call: (toolName: string, args: Record<string, unknown>) => Promise<string>;
+  call: (toolName: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>;
 }
 
 /**
@@ -514,14 +514,14 @@ export function createMcpTools(
             properties: {},
           },
         },
-        async execute(args) {
+        async execute(args, ctx) {
           // MCP 调用日志：确认「模型确实决定调用」以及参数是否对
           dbg(
             'mcp',
             `→ ${conn.serverName}/${tool.name} args=${JSON.stringify(args).slice(0, 300)}`,
           );
           try {
-            const text = await conn.call(tool.name, args);
+            const text = await conn.call(tool.name, args, ctx.signal);
             dbg('mcp', `← ${conn.serverName}/${tool.name} ok ${text.length} 字符`);
             return { ok: true, content: text };
           } catch (e) {

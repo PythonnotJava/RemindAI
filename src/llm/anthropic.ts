@@ -17,6 +17,7 @@ import { parseDataUrl } from './image_data';
 export { normalizeAnthropicUrl };
 
 interface BlockAccum {
+  initialInput?: unknown;
   type: string;
   id?: string;
   name?: string;
@@ -225,6 +226,7 @@ export async function* streamAnthropic(req: LlmRequest): AsyncGenerator<LlmStrea
           const idx = json.index as number;
           const block = json.content_block as BlockAccum & { input?: unknown };
           blocks.set(idx, {
+            initialInput: block?.input,
             type: block?.type ?? 'text',
             id: block?.id,
             name: block?.name,
@@ -284,13 +286,24 @@ export async function* streamAnthropic(req: LlmRequest): AsyncGenerator<LlmStrea
     }
   }
 
+  if (req.agentAttempt && !sawStop) throw new Error('读取响应失败：流提前结束，缺少完成标记');
+  if (req.agentAttempt) {
+    for (const block of blocks.values()) {
+      if (block.type !== 'tool_use') continue;
+      if (finishReason === 'max_tokens') throw new Error('工具参数超过输出上限，已阻止执行');
+      try {
+        const args = block.text ? JSON.parse(block.text) : block.initialInput;
+        if (!block.name || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error();
+      } catch { throw new Error('工具参数不完整，已阻止执行'); }
+    }
+  }
   const toolCalls: WireToolCall[] = [...blocks.entries()]
     .sort((a, b) => a[0] - b[0])
     .filter(([, v]) => v.type === 'tool_use' && v.name)
     .map(([idx, v]) => ({
       id: v.id || `toolu_${idx}`,
       name: v.name as string,
-      arguments: repairJson(v.text),
+      arguments: repairJson(v.text || JSON.stringify(v.initialInput ?? {})),
     }));
 
   yield {

@@ -423,6 +423,7 @@ export function MessageList({
               args={tc.arguments}
               result={tc.result}
               ok={tc.ok}
+              cancelled={tc.cancelled}
               live
             />
           ))}
@@ -661,6 +662,7 @@ function MessageItem({
           args={tc.arguments}
           result={tc.result}
           ok={tc.ok}
+          cancelled={tc.cancelled}
         />
       ))}
 
@@ -926,12 +928,14 @@ function ToolCard({
   args,
   result,
   ok,
+  cancelled,
   live,
 }: {
   name: string;
   args: Record<string, unknown>;
   result?: string;
   ok?: boolean;
+  cancelled?: boolean;
   /** 这条卡来自「正在跑的那一轮」：没结果时显示运行中，而不是空白 */
   live?: boolean;
 }) {
@@ -940,17 +944,18 @@ function ToolCard({
 
   // 子 Agent 用专门的进度卡：它一次跑多个任务，
   // 展示成一条工具调用太浪费，看不出哪个任务成了哪个没成。
-  if (name === 'spawn_subagents') {
+  if (!cancelled && name === 'spawn_subagents') {
     return <SubAgentCard args={args} result={result} ok={ok} live={live} />;
   }
 
   const summary = summarizeArgs(args);
-  const hint = resultHint(name, result);
+  const hint = cancelled ? '' : resultHint(name, result);
+  const failed = ok === false && !cancelled;
   // 这一轮的卡、还没拿到结果 = 正跑着：图标转圈 + 卡片描边提亮
   const running = Boolean(live) && result == null;
 
   return (
-    <div className={`tool-card${ok === false ? ' failed' : ''}${running ? ' running' : ''}`}>
+    <div className={`tool-card${failed ? ' failed' : ''}${running ? ' running' : ''}`}>
       <div className="tool-card-head" onClick={() => setOpen((v) => !v)}>
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         {running ? (
@@ -970,13 +975,14 @@ function ToolCard({
         >
           {summary}
         </span>
-        {ok === false && <span className="tool-fail-tag">{t('chat.toolFailed')}</span>}
+        {cancelled && <span className="tool-hint">{t('chat.toolStopped')}</span>}
+        {failed && <span className="tool-fail-tag">{t('chat.toolFailed')}</span>}
         {running && <span className="tool-hint tool-running-tag">{t('chat.toolRunning')}</span>}
         {/* 结果概要放在标题行：不展开也能知道大致结果 */}
         {hint && <span className="tool-hint">{hint}</span>}
       </div>
       {/* 失败原因直接摆出来：展开才看到等于没提示 */}
-      {ok === false && <div className="tool-fail-body">{failureText(name, result)}</div>}
+      {failed && <div className="tool-fail-body">{failureText(name, result)}</div>}
       {open && (
         <div className="tool-card-body">
           <div className="tool-section-label">args</div>

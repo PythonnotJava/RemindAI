@@ -179,6 +179,16 @@ export async function* streamOpenAi(req: LlmRequest): AsyncGenerator<LlmStreamEv
     }
   }
 
+  if (req.agentAttempt && !sawDone && !finishSeen) throw new Error('读取响应失败：流提前结束，缺少完成标记');
+  if (req.agentAttempt && tools.size) {
+    if (finishReason === 'length') throw new Error('工具参数超过输出上限，已阻止执行');
+    for (const tool of tools.values()) {
+      try {
+        const args = JSON.parse(tool.argsText);
+        if (!tool.name || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error();
+      } catch { throw new Error('工具参数不完整，已阻止执行'); }
+    }
+  }
   const toolCalls: WireToolCall[] = [...tools.entries()]
     .sort((a, b) => a[0] - b[0])
     .filter(([, v]) => v.name)

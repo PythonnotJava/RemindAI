@@ -62,6 +62,7 @@ fn ps_quote(s: &str) -> String {
 /// rg 缺失时返回错误，由前端回退到 fs_search（纯 Rust 实现）。
 #[tauri::command]
 pub async fn rg_search(
+    job_id: Option<String>,
     app: AppHandle,
     workspace: String,
     pattern: String,
@@ -115,7 +116,8 @@ pub async fn rg_search(
     let out = tauri::async_runtime::spawn_blocking(move || {
         let target = search_target(&ws, path.as_deref().unwrap_or("."))?;
         args.push(target.to_string_lossy().into_owned());
-        crate::proc::exec_program(&rg.to_string_lossy(), &args, 30_000)
+        let job = crate::foreground::Job::register(job_id)?;
+        crate::proc::exec_program_for(&job, &rg.to_string_lossy(), &args, 30_000)
     })
     .await;
 
@@ -285,6 +287,7 @@ mod search_tests {
 /// 它输出的是压缩过的摘要（省 60~90% token）。凡是噪音大的命令都该走这里。
 #[tauri::command]
 pub async fn rtk_run(
+    job_id: Option<String>,
     app: AppHandle,
     workspace: String,
     command: String,
@@ -314,7 +317,10 @@ pub async fn rtk_run(
     );
     let ws = PathBuf::from(&workspace);
     let ms = timeout_ms.unwrap_or(120_000);
-    match tauri::async_runtime::spawn_blocking(move || crate::proc::exec(&ws, &full, ms)).await {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let job = crate::foreground::Job::register(job_id)?;
+        crate::proc::exec(&job, &ws, &full, ms)
+    }).await {
         Ok(Ok(v)) => ok(v),
         Ok(Err(e)) => err(e),
         Err(e) => err(format!("执行失败：{e}")),
